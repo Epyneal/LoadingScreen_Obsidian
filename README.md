@@ -1,33 +1,39 @@
 # Loading Screen
 
-Loading Screen est un plugin de preuve de concept pour Obsidian Desktop. Au démarrage, il affiche une animation muette et la retire quand l’espace de travail signale qu’il a restauré sa disposition. Le plugin utilise l’API `workspace.onLayoutReady`. Obsidian doit avoir commencé à charger les plugins communautaires pour que l’écran puisse apparaître.
+Loading Screen 1.0.0 personnalise l’écran de démarrage d’Obsidian Desktop. Par défaut, il conserve le fond noir, le WebM opaque et muet en boucle, la taille et le centrage d’origine ainsi que le fondu de 220 ms du POC. L’écran apparaît pendant le chargement des plugins communautaires et se retire quand l’espace de travail a restauré sa disposition.
 
 ## Installation locale
 
-1. Repérez le dossier de configuration actif du coffre, y compris si un dossier personnalisé remplace `.obsidian`. Fermez complètement Obsidian.
-2. Sauvegardez `community-plugins.json` hors de la configuration active. Copiez le dossier `loading-screen` de ce dépôt dans le sous-dossier `plugins` du dossier de configuration actif.
-3. Ajoutez `"loading-screen"` au début du tableau dans `community-plugins.json`. Si l’identifiant figure déjà dans le tableau, déplacez-le. Gardez les autres entrées dans leur ordre initial.
-4. Redémarrez Obsidian. Les plugins communautaires doivent être autorisés sur ce coffre.
+1. Repérez le dossier de configuration actif du coffre. Un dossier personnalisé peut remplacer `.obsidian`. Fermez complètement Obsidian.
+2. Pour une première installation, sauvegardez `community-plugins.json`, puis copiez le dossier `loading-screen` dans le sous-dossier `plugins` du dossier actif. Redémarrez et activez **Loading Screen** dans **Modules complémentaires**.
+3. Pour une mise à jour, remplacez uniquement `main.js`, `manifest.json` et `animation.webm` dans le dossier du plugin. Les réglages et imports existants restent dans ce dossier.
 
-Le dossier du plugin contient `manifest.json`, `main.js` et `animation.webm`. Aucune compilation ou dépendance supplémentaire n’est requise. L’animation VP9 du POC dure 3,003 secondes et est lue en boucle pendant le chargement. Le plugin lance la lecture de façon asynchrone. Au signal `onLayoutReady`, il libère immédiatement les interactions et lance un fondu de 220 ms. Il le saute si le système demande moins d’animations.
+Les paramètres s’ouvrent dans **Paramètres → Loading Screen**. Le dossier contient le plugin exécutable et son WebM d’origine. Aucune compilation ou dépendance supplémentaire n’est requise.
 
-Échap ferme l’écran. Une erreur de lecture le retire immédiatement. Un délai de secours de 60 secondes le retire si l’espace de travail tarde à se déclarer prêt et que le thread d’interface répond.
+## Paramètres
 
-## Validation
+| Réglage | Fonction |
+| --- | --- |
+| **Background** | Couleur unie, dégradé à deux couleurs et angle de 0 à 360°, ou image recadrée pour couvrir la fenêtre. La couleur unie sert de repli si l’image est absente ou illisible. Formats PNG, JPEG, WebP, AVIF et BMP jusqu’à 20 Mio. |
+| **Animation** | Animation d’origine ou import WebM, MP4 ou GIF jusqu’à 50 Mio. Les vidéos sont muettes et en boucle. Un GIF suit la durée et les répétitions intégrées au fichier. Le codec du MP4 doit être pris en charge par Obsidian. |
+| **Size**, **Horizontal position**, **Vertical position** | Taille de 10 à 100 % et alignement horizontal et vertical de 0 à 100 %. Les valeurs 50 % centrent l’animation. |
+| **Fade-out duration** | Fondu de 0 à 2 000 ms. La préférence système de réduction des animations supprime le fondu. |
+| **Preview** | Même écran en plein écran qu’au démarrage. Cliquez ou appuyez sur Échap pour voir le fondu avec les réglages actuels. |
+| **Reset settings** | Après confirmation, restaure les valeurs par défaut et supprime les copies importées par le plugin. Les fichiers d’origine restent accessibles à leur emplacement initial. |
+| **Community plugin position** | Position dans la liste enregistrée pour le coffre. **Move to first…** demande une confirmation, déplace uniquement Loading Screen, puis indique qu’un redémarrage est nécessaire. Le bouton est désactivé si le plugin est déjà premier. |
 
-- Lancez `node test.cjs` pour vérifier le cycle de vie simulé, y compris les chemins de configuration personnalisés, la fermeture sur Échap et la récupération après une erreur média.
-- Sur Obsidian Desktop, comparez plusieurs démarrages du même coffre avec et sans le plugin. Relevez le temps jusqu’à `onLayoutReady` avec le même point de départ pour les deux séries.
-- Dans les outils de développement, relevez les entrées de performance dont le nom commence par `loading-screen:`. Elles indiquent l’insertion de l’écran, la première image vidéo présentée au compositeur quand l’API est disponible, le signal de disponibilité de l’espace de travail et le retrait de l’écran.
-- Un démarrage rapide peut terminer avant la fin d’une boucle. Vérifiez la boucle entière pendant un démarrage suffisamment long ou en lisant le même WebM avec les mêmes attributs vidéo dans le moteur d’Obsidian.
-- L’ordre dans `community-plugins.json` concerne les plugins communautaires du coffre. Le premier affichage réel dépend aussi de la disponibilité du moteur de rendu au démarrage.
+Les paramètres et les copies des médias sont enregistrés dans le dossier local du plugin, sous `data.json` et `media/`. Les références sont relatives à la configuration du coffre. Le plugin valide les imports avec le moteur média d’Obsidian, sans téléversement par le plugin. Pour sauvegarder vos réglages, conservez `data.json` et `media/` ensemble.
 
-### Mesures du POC
+## Démarrage et validation
 
-Sur Obsidian Desktop 1.15.1 sous Windows, trois démarrages après fermeture complète ont présenté la première image entre 2,82 et 3,07 s après le début de la navigation du moteur de rendu, avec 2,11 à 2,32 s d’avance sur le signal de disponibilité de l’espace de travail. L’écran a été retiré 253 à 296 ms après ce signal.
+Le plugin lit les réglages de façon asynchrone, sans bloquer le chargement d’Obsidian. Si l’espace de travail est déjà prêt, l’écran est ignoré. Le signal `onLayoutReady` rend immédiatement la fenêtre interactive. Échap ferme l’écran, une erreur d’animation le retire et un minuteur de secours intervient après 60 s lorsque le thread d’interface répond.
 
-Les rechargements instrumentés avec la fenêtre visible ont donné une médiane de 3,39 s jusqu’à la disponibilité de l’espace de travail sans le plugin (2 essais) et de 3,40 s avec le plugin (4 essais). Cet échantillon ne montre pas de ralentissement notable. Il ne suffit pas à isoler le coût du plugin à froid ni à extrapoler à d’autres coffres.
+Exécutez `node --test test.cjs` pour tester les réglages, la persistance, le rendu partagé entre aperçu et démarrage, l’ordre et la fermeture de l’écran. Dans Obsidian, les entrées de performance `loading-screen:` indiquent l’insertion, la première image vidéo présentée au compositeur quand l’API est disponible, la disponibilité de l’espace de travail et le retrait. Le premier affichage reste soumis à la disponibilité du moteur de rendu.
 
-Deux essais de lecture du WebM au premier plan dans le moteur d’Obsidian ont confirmé deux boucles chacun, avec respectivement 2 et 7 images perdues sur 185. Les mesures de disponibilité et de vidéo proviennent des repères du moteur de rendu. La fluidité parfaite à chaque démarrage reste à vérifier sur d’autres configurations.
-Pour retirer le POC, fermez Obsidian, retirez `"loading-screen"` de `community-plugins.json`, puis retirez son dossier de `plugins`. Utilisez la sauvegarde intégrale uniquement si aucune autre modification de la liste n’est intervenue.
+## Diffusion future
 
-[Documentation Obsidian sur l’installation locale](https://docs.obsidian.md/plugins/build) · [Chargement des plugins et `onLayoutReady`](https://docs.obsidian.md/plugins/guides/load-time)
+La version minimale déclarée est 1.7.2. L’interface de réglages utilise l’API native et l’écriture de l’ordre passe par l’adaptateur du coffre. Obsidian ne fournit pas d’API publique de réordonnancement des plugins. La V1 utilise le tableau `community-plugins.json` du dossier de configuration actif et aligne l’ordre en mémoire quand cette représentation est disponible et concorde. Ce point devra être revérifié sur les versions visées avant diffusion.
+
+Le paquet de distribution devra livrer le WebM d’origine avec le plugin. Avant toute soumission, validez la méthode d’empaquetage des médias, les conditions de diffusion du WebM et le choix de licence.
+
+[Installation locale dans Obsidian](https://docs.obsidian.md/plugins/build) · [Paramètres natifs](https://docs.obsidian.md/plugins/ui/settings) · [Chargement des plugins](https://docs.obsidian.md/plugins/guides/load-time)

@@ -1,9 +1,9 @@
 {
   "id": "loading-screen",
   "name": "Loading Screen",
-  "version": "0.0.1",
-  "minAppVersion": "1.5.0",
-  "description": "Experimental loading screen for Obsidian startup.",
+  "version": "1.0.0",
+  "minAppVersion": "1.7.2",
+  "description": "Customize Obsidian’s startup screen with local backgrounds and animations.",
   "author": "Troublante Acide",
   "isDesktopOnly": true
 }
