@@ -1,0 +1,9 @@
+{
+  "id": "loading-screen",
+  "name": "Loading Screen",
+  "version": "0.0.1",
+  "minAppVersion": "1.5.0",
+  "description": "Experimental loading screen for Obsidian startup.",
+  "author": "Troublante Acide",
+  "isDesktopOnly": true
+}
