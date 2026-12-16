@@ -1,6 +1,6 @@
 # Loading Screen
 
-Loading Screen 1.0.0 personnalise l’écran de démarrage d’Obsidian Desktop. Par défaut, il conserve le fond noir, le WebM opaque et muet en boucle, la taille et le centrage d’origine ainsi que le fondu de 220 ms du POC. L’écran apparaît pendant le chargement des plugins communautaires et se retire quand l’espace de travail a restauré sa disposition.
+Loading Screen 1.1.0 personnalise l’écran de démarrage d’Obsidian Desktop. Le mode **Minimal**, activé par défaut, conserve le rendu et les personnalisations de la V1.0. Avec les valeurs d’origine, il affiche le WebM opaque et muet en boucle sur fond noir, puis applique un fondu de 220 ms quand l’espace de travail est prêt.
 
 ## Installation locale
 
@@ -14,11 +14,12 @@ Les paramètres s’ouvrent dans **Paramètres → Loading Screen**. Le dossier 
 
 | Réglage | Fonction |
 | --- | --- |
+| **Display mode** | **Minimal** conserve la disposition d’origine. **Detailed** réduit et surélève légèrement l’animation pour faire place au message de chargement. Les réglages de fond, de taille, de position et de fondu s’appliquent aux deux modes. |
 | **Background** | Couleur unie, dégradé à deux couleurs et angle de 0 à 360°, ou image recadrée pour couvrir la fenêtre. La couleur unie sert de repli si l’image est absente ou illisible. Formats PNG, JPEG, WebP, AVIF et BMP jusqu’à 20 Mio. |
 | **Animation** | Animation d’origine ou import WebM, MP4 ou GIF jusqu’à 50 Mio. Les vidéos sont muettes et en boucle. Un GIF suit la durée et les répétitions intégrées au fichier. Le codec du MP4 doit être pris en charge par Obsidian. |
 | **Size**, **Horizontal position**, **Vertical position** | Taille de 10 à 100 % et alignement horizontal et vertical de 0 à 100 %. Les valeurs 50 % centrent l’animation. |
 | **Fade-out duration** | Fondu de 0 à 2 000 ms. La préférence système de réduction des animations supprime le fondu. |
-| **Preview** | Même écran en plein écran qu’au démarrage. Cliquez ou appuyez sur Échap pour voir le fondu avec les réglages actuels. |
+| **Preview** | Aperçu plein écran du mode sélectionné. **Detailed** utilise le texte générique en dehors du démarrage. Cliquez ou appuyez sur Échap pour tester le fondu. |
 | **Reset settings** | Après confirmation, restaure les valeurs par défaut et supprime les copies importées par le plugin. Les fichiers d’origine restent accessibles à leur emplacement initial. |
 | **Community plugin position** | Position dans la liste enregistrée pour le coffre. **Move to first…** demande une confirmation, déplace uniquement Loading Screen, puis indique qu’un redémarrage est nécessaire. Le bouton est désactivé si le plugin est déjà premier. |
 
@@ -28,11 +29,15 @@ Les paramètres et les copies des médias sont enregistrés dans le dossier loca
 
 Le plugin lit les réglages de façon asynchrone, sans bloquer le chargement d’Obsidian. Si l’espace de travail est déjà prêt, l’écran est ignoré. Le signal `onLayoutReady` rend immédiatement la fenêtre interactive. Échap ferme l’écran, une erreur d’animation le retire et un minuteur de secours intervient après 60 s lorsque le thread d’interface répond.
 
-Exécutez `node --test test.cjs` pour tester les réglages, la persistance, le rendu partagé entre aperçu et démarrage, l’ordre et la fermeture de l’écran. Dans Obsidian, les entrées de performance `loading-screen:` indiquent l’insertion, la première image vidéo présentée au compositeur quand l’API est disponible, la disponibilité de l’espace de travail et le retrait. Le premier affichage reste soumis à la disponibilité du moteur de rendu.
+En mode **Detailed**, Loading Screen lit l’identifiant que le gestionnaire natif renseigne pendant le chargement d’un plugin, puis affiche le nom de son manifeste. En l’absence d’un identifiant ou d’un nom exploitable, le texte revient à **Loading Obsidian…**. Le nouveau texte apparaît avec un court fondu, désactivé si le système demande moins d’animations. **Workspace ready** correspond au signal de restauration de la disposition. Un plugin chargé entre deux images peut passer trop vite pour être affiché.
+
+Exécutez `node --test test.cjs` pour tester le rendu des deux modes, le signal natif et son repli, les réglages, la persistance, l’ordre et la fermeture de l’écran. Dans Obsidian, les entrées de performance `loading-screen:` indiquent l’insertion, la première image vidéo présentée au compositeur quand l’API est disponible, la disponibilité de l’espace de travail et le retrait. Le premier affichage reste soumis à la disponibilité du moteur de rendu.
 
 ## Diffusion future
 
 La version minimale déclarée est 1.7.2. L’interface de réglages utilise l’API native et l’écriture de l’ordre passe par l’adaptateur du coffre. Obsidian ne fournit pas d’API publique de réordonnancement des plugins. La V1 utilise le tableau `community-plugins.json` du dossier de configuration actif et aligne l’ordre en mémoire quand cette représentation est disponible et concorde. Ce point devra être revérifié sur les versions visées avant diffusion.
+
+L’identifiant du plugin en cours de chargement est lu sans modifier le gestionnaire. Ce champ interne a été vérifié sur Obsidian 1.15.1. Les versions qui ne l’exposent pas utilisent le texte générique en mode **Detailed**.
 
 Le paquet de distribution devra livrer le WebM d’origine avec le plugin. Avant toute soumission, validez la méthode d’empaquetage des médias, les conditions de diffusion du WebM et le choix de licence.
 

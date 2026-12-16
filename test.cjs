@@ -24,6 +24,7 @@ const IMAGE = "background-12345678-9abc-4def-8123-456789abcdef.png";
 
 function setup(options = {}) {
   const timers = new Map();
+  const frames = new Map();
   const events = new Map();
   const roots = [];
   const paths = [];
@@ -50,6 +51,11 @@ function setup(options = {}) {
       removeEventListener(name) { listeners.delete(name); },
       setAttribute() {},
       focus() {},
+      animate(keyframes, timing) {
+        const transition = { keyframes, timing, cancel() { this.canceled = true; } };
+        this.transition = transition;
+        return transition;
+      },
       appendChild(child) { this.children.push(child); },
       remove() { this.removed = true; },
       set src(value) {
@@ -69,6 +75,8 @@ function setup(options = {}) {
   global.window = {
     setTimeout(callback, ms) { timers.set(++nextTimer, { callback, ms }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
+    requestAnimationFrame(callback) { frames.set(++nextTimer, callback); return nextTimer; },
+    cancelAnimationFrame(id) { frames.delete(id); },
     matchMedia() { return { matches: options.reduced ?? false }; },
     addEventListener(name, callback) { events.set(name, callback); },
     removeEventListener(name) { events.delete(name); }
@@ -112,7 +120,13 @@ function setup(options = {}) {
 
   plugin.onload();
   return {
-    plugin, paths, files, writes, timers, events, roots, enabled, tab,
+    plugin, paths, files, writes, timers, events, roots, enabled, tab, frames,
+    paint() {
+      for (const [id, callback] of [...frames]) {
+        frames.delete(id);
+        callback();
+      }
+    },
     ready() { workspace.layoutReady = true; readyCallback?.(); },
     runTimer(ms) {
       const match = [...timers].find(([, timer]) => timer.ms === ms);
@@ -127,6 +141,8 @@ test("POC defaults keep the opaque fullscreen video, loop, and 220 ms fade", asy
   const h = setup({ dir: ".custom/plugins/loading-screen" });
   assert.equal(h.roots.length, 0, "Settings read does not block Obsidian");
   await h.plugin.settingsReady;
+  assert.equal(h.plugin.settings.displayMode, "minimal");
+  assert.equal(h.frames.size, 0);
   assert.ok(h.tab);
   const { overlay, animation } = h.plugin.screen;
   assert.equal(overlay.style.background, "#000000");
@@ -135,6 +151,7 @@ test("POC defaults keep the opaque fullscreen video, loop, and 220 ms fade", asy
   assert.equal(animation.style.height, "100%");
   assert.equal(animation.style.objectFit, "contain");
   assert.equal(animation.style.transform, undefined);
+  assert.deepEqual(overlay.children, [animation]);
   assert.equal(animation.loop, true);
   assert.equal(animation.muted, true);
   assert.equal(h.paths[0], ".custom/plugins/loading-screen/animation.webm");
@@ -147,6 +164,69 @@ test("POC defaults keep the opaque fullscreen video, loop, and 220 ms fade", asy
   assert.equal(overlay.removed, true);
   assert.equal(h.events.size, 0);
   assert.equal(h.timers.size, 0);
+});
+
+test("detailed mode follows the native in-flight ID, never the last plugin instance", async () => {
+  const h = setup({ saved: { displayMode: "detailed" } });
+  const manager = h.plugin.app.plugins;
+  manager.manifests = { a: { name: "First plugin" }, b: { name: "Second plugin" } };
+  manager.plugins = { a: { manifest: manager.manifests.a } };
+  manager.loadingPluginId = "a";
+  await h.plugin.settingsReady;
+  const { status, animation, overlay } = h.plugin.screen;
+  assert.equal(status.textContent, "Loading plugin: First plugin");
+  assert.equal(animation.style.width, "96%");
+  assert.equal(overlay.children[0].style.inset, "0 0 10%");
+  const firstTransition = status.transition;
+  h.paint();
+  assert.equal(status.transition, firstTransition);
+  manager.loadingPluginId = null;
+  h.paint();
+  assert.equal(status.textContent, "Loading Obsidian…");
+  assert.equal(firstTransition.canceled, true);
+  manager.loadingPluginId = "b";
+  h.paint();
+  assert.equal(status.textContent, "Loading plugin: Second plugin");
+  manager.loadingPluginId = "unknown";
+  h.paint();
+  assert.equal(status.textContent, "Loading Obsidian…");
+  h.ready();
+  assert.equal(status.textContent, "Workspace ready");
+  assert.equal(h.frames.size, 0);
+  h.runTimer(250);
+  assert.equal(status.transition.canceled, true);
+});
+
+test("detailed preview shares placement and uses generic text with no startup observer", async () => {
+  const h = setup({ ready: true, reduced: true, saved: {
+    displayMode: "detailed", size: 75, horizontal: 20, vertical: 80
+  } });
+  await h.plugin.settingsReady;
+  h.plugin.app.plugins.loadingPluginId = "a";
+  h.plugin.app.plugins.manifests = { a: { name: "First plugin" } };
+  await h.plugin.preview();
+  const { animation, status, overlay } = h.plugin.screen;
+  assert.equal(status.textContent, "Loading Obsidian…");
+  assert.equal(animation.style.width, "72%");
+  assert.equal(animation.style.left, "20%");
+  assert.equal(animation.style.top, "80%");
+  assert.equal(h.frames.size, 0);
+  overlay.listeners.get("click")();
+  assert.equal(h.plugin.screen, null);
+});
+
+test("unknown native state is generic and reduced motion skips text transitions", async () => {
+  const h = setup({ reduced: true, saved: { displayMode: "detailed" } });
+  await h.plugin.settingsReady;
+  const { status } = h.plugin.screen;
+  assert.equal(status.textContent, "Loading Obsidian…");
+  h.plugin.app.plugins.manifests = { a: { name: "First plugin" } };
+  h.plugin.app.plugins.loadingPluginId = "a";
+  h.paint();
+  assert.equal(status.textContent, "Loading plugin: First plugin");
+  assert.equal(status.transition, undefined);
+  h.plugin.onunload();
+  assert.equal(h.frames.size, 0);
 });
 
 test("no splash when ready, ready during settings read, or unloaded during settings read", async () => {

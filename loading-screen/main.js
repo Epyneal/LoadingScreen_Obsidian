@@ -6,7 +6,9 @@ const PREFIX = "[Loading Screen]";
 const TIMING_PREFIX = "loading-screen:";
 const SAFETY_MS = 60_000;
 const MIB = 1024 * 1024;
+const GENERIC_STATUS = "Loading Obsidian…";
 const DEFAULTS = Object.freeze({
+  displayMode: "minimal",
   backgroundMode: "solid",
   color: "#000000",
   gradientStart: "#000000",
@@ -41,6 +43,7 @@ function mediaName(kind, name) {
 function readSettings(saved) {
   const values = { ...DEFAULTS };
   if (!saved || typeof saved !== "object") return values;
+  if (saved.displayMode === "detailed") values.displayMode = "detailed";
   if (["solid", "gradient", "image"].includes(saved.backgroundMode)) values.backgroundMode = saved.backgroundMode;
 
   for (const key of ["color", "gradientStart", "gradientEnd"]) {
@@ -179,6 +182,10 @@ class LoadingScreenSettings extends PluginSettingTab {
           setting.setDesc(plugin.settings[key] + unit);
         }));
     };
+
+    control("Display mode", "Detailed leaves room for the current startup status.")
+      .addDropdown(dropdown => dropdown.addOptions({ minimal: "Minimal", detailed: "Detailed" })
+        .setValue(values.displayMode).onChange(value => update("displayMode", value)));
 
     heading("Background");
     new Setting(containerEl).setName("Background type").addDropdown(dropdown => dropdown
@@ -454,17 +461,19 @@ module.exports = class LoadingScreen extends Plugin {
     }
 
     const gif = settings.animationFile?.endsWith(".gif");
+    const detailed = settings.displayMode === "detailed";
+    const size = detailed ? settings.size * 0.96 : settings.size;
     const animation = screen.document.createElement(gif ? "img" : "video");
     screen.animation = animation;
     animation.setAttribute("aria-hidden", "true");
     Object.assign(animation.style, {
-      display: "block", width: settings.size + "%", height: settings.size + "%", objectFit: "contain",
+      display: "block", width: size + "%", height: size + "%", objectFit: "contain",
       pointerEvents: "none"
     });
     if (settings.horizontal !== 50 || settings.vertical !== 50) {
       animation.style.objectPosition = settings.horizontal + "% " + settings.vertical + "%";
     }
-    if (settings.size !== 100 || screen.background) {
+    if (size !== 100 || screen.background) {
       Object.assign(animation.style, {
         position: "absolute", left: settings.horizontal + "%", top: settings.vertical + "%",
         transform: "translate(-" + settings.horizontal + "%, -" + settings.vertical + "%)"
@@ -487,12 +496,14 @@ module.exports = class LoadingScreen extends Plugin {
     animation.addEventListener("error", () => this.mediaFailed(screen, "Animation unavailable"), { once: true });
     animation.src = this.resource(settings.animationFile
       ? this.mediaDirectory + "/" + settings.animationFile : this.directory + "/animation.webm");
-    overlay.appendChild(animation);
+    if (detailed) this.addStatusLayout(screen, animation);
+    else overlay.appendChild(animation);
     screen.document.body.appendChild(overlay);
 
     if (screen.mode === "startup") {
       performance.mark(TIMING_PREFIX + "inserted");
       this.log("Overlay inserted");
+      if (screen.status) this.watchStatus(screen);
     } else {
       screen.previousFocus = screen.document.activeElement;
       overlay.tabIndex = -1;
@@ -526,6 +537,60 @@ module.exports = class LoadingScreen extends Plugin {
     if (!gif) animation.play()?.catch(error => this.mediaFailed(screen, error));
   }
 
+  addStatusLayout(screen, animation) {
+    const layer = screen.document.createElement("div");
+    Object.assign(layer.style, { position: "absolute", inset: "0 0 10%", pointerEvents: "none" });
+    layer.appendChild(animation);
+    screen.overlay.appendChild(layer);
+
+    const caption = screen.document.createElement("div");
+    caption.className = "loading-screen-status";
+    Object.assign(caption.style, {
+      position: "absolute", insetInline: "0", bottom: "3%", textAlign: "center",
+      paddingInline: "1rem", pointerEvents: "none"
+    });
+    const status = screen.document.createElement("span");
+    status.textContent = GENERIC_STATUS;
+    Object.assign(status.style, {
+      display: "inline-block", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis",
+      whiteSpace: "nowrap", padding: "0.35em 0.85em", borderRadius: "0.5em",
+      background: "rgba(0, 0, 0, 0.8)", color: "#fff",
+      font: "500 14px/1.4 var(--font-interface, system-ui)"
+    });
+    caption.appendChild(status);
+    screen.overlay.appendChild(caption);
+    screen.status = status;
+    screen.animateStatus = !screen.window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  watchStatus(screen) {
+    const update = () => {
+      if (this.screen !== screen || screen.dismissing) return;
+      const manager = this.app.plugins;
+      // Obsidian sets this field immediately before loading and clears it on success or failure.
+      // The enabled list and instantiated plugins cannot indicate work still in progress.
+      const id = manager?.loadingPluginId;
+      const name = typeof id === "string" && Object.hasOwn(manager.manifests ?? {}, id)
+        ? manager.manifests[id]?.name : null;
+      const message = typeof name === "string" && name.trim()
+        ? "Loading plugin: " + name.trim() : GENERIC_STATUS;
+      this.setStatus(screen, message);
+      screen.statusFrame = screen.window.requestAnimationFrame(update);
+    };
+    update();
+  }
+
+  setStatus(screen, message) {
+    if (screen.status.textContent === message) return;
+    screen.statusTransition?.cancel();
+    // Replace the name first so an outgoing caption never lingers over the next plugin.
+    screen.status.textContent = message;
+    if (screen.animateStatus) {
+      screen.statusTransition = screen.status.animate?.([{ opacity: 0.55 }, { opacity: 1 }],
+        { duration: 150, easing: "ease-out" });
+    }
+  }
+
   resource(path) {
     return this.adapter.getResourcePath(normalizePath(path));
   }
@@ -544,6 +609,11 @@ module.exports = class LoadingScreen extends Plugin {
       if (reason === "layout ready") performance.mark(TIMING_PREFIX + "layout-ready");
       this.log("Dismissing: " + reason);
     }
+    if (screen.statusFrame !== undefined) {
+      screen.window.cancelAnimationFrame(screen.statusFrame);
+      screen.statusFrame = undefined;
+      this.setStatus(screen, reason === "layout ready" ? "Workspace ready" : GENERIC_STATUS);
+    }
     screen.window.clearTimeout(screen.watchdog);
     if (!screen.fadeMs || screen.window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       this.dispose(screen);
@@ -559,6 +629,8 @@ module.exports = class LoadingScreen extends Plugin {
     this.screen = null;
     screen.window.clearTimeout(screen.watchdog);
     screen.window.clearTimeout(screen.fadeTimer);
+    if (screen.statusFrame !== undefined) screen.window.cancelAnimationFrame(screen.statusFrame);
+    screen.statusTransition?.cancel();
     if (screen.escape) screen.keyboardTarget.removeEventListener("keydown", screen.escape, true);
     if (screen.close) screen.window.removeEventListener("pagehide", screen.close);
     if (screen.scope) this.app.keymap.popScope(screen.scope);
