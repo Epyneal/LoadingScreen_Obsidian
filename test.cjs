@@ -137,7 +137,7 @@ function setup(options = {}) {
   };
 }
 
-test("POC defaults keep the opaque fullscreen video, loop, and 220 ms fade", async () => {
+test("defaults keep the fullscreen WebM, black background, loop, and 220 ms fade", async () => {
   const h = setup({ dir: ".custom/plugins/loading-screen" });
   assert.equal(h.roots.length, 0, "Settings read does not block Obsidian");
   await h.plugin.settingsReady;

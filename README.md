@@ -1,6 +1,6 @@
 # Loading Screen
 
-Loading Screen 1.1.0 personnalise l’écran de démarrage d’Obsidian Desktop. Le mode **Minimal**, activé par défaut, conserve le rendu et les personnalisations de la V1.0. Avec les valeurs d’origine, il affiche le WebM opaque et muet en boucle sur fond noir, puis applique un fondu de 220 ms quand l’espace de travail est prêt.
+Loading Screen 1.1.0 personnalise l’écran de démarrage d’Obsidian Desktop. Le mode **Minimal**, activé par défaut, conserve la disposition et les personnalisations de la V1.0. Le WebM par défaut est transparent, muet et lu en boucle. Son canal alpha laisse voir le fond uni, le dégradé ou l’image choisie. Le fond par défaut est noir et le fondu de sortie dure 220 ms quand l’espace de travail est prêt.
 
 ## Installation locale
 
