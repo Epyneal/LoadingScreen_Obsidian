@@ -1,5 +1,24 @@
 # Loading Screen
 
+## Expérience Graph sur la base 1.1.0
+
+Dans la palette de commandes, **Loading Screen: Preview Graph** calcule et rejoue le graphe du coffre en cinq secondes environ, quel que soit le mode sélectionné. Cliquez ou appuyez sur Échap pour fermer. Pour utiliser le graphe au démarrage, sélectionnez **Paramètres → Loading Screen → Display mode → Graph (experimental)**. **Open preview** permet également de préparer le cache immédiatement. Les fonds, la taille, la position et le fondu restent réglables. Le média de la V1.1 reste disponible en revenant à Minimal ou Detailed.
+
+Pour tester la branche sur une installation 1.1.0, sauvegardez le dossier du plugin hors du coffre, puis remplacez uniquement `main.js`. Le manifeste et le WebM restent ceux de la 1.1.0. Pour recharger le code sans redémarrage, désactivez et réactivez Loading Screen. Vérifiez ensuite sa position sous **Load order** car cette manipulation peut le placer en dernier. Pour revenir à la version initiale, sélectionnez votre mode précédent et restaurez le `main.js` sauvegardé, puis rechargez le plugin. **Reset settings** supprime aussi les imports et ne convient pas à ce retour arrière.
+
+### Ce que représente le graphe
+
+- Après ouverture, les notes Markdown viennent de `getMarkdownFiles()` et les liens de [MetadataCache.resolvedLinks](https://docs.obsidian.md/Reference/TypeScript+API/MetadataCache/resolvedLinks). Un trait regroupe les liens entre deux notes, dans les deux sens. Les notes orphelines restent visibles. Les pièces jointes, liens non résolus et boucles sur une même note sont exclus. Les filtres de la vue native ne sont pas repris.
+- Le calcul des forces et de l’ordre d’apparition se fait dans un Web Worker. La taille et la teinte des points dépendent du nombre de voisins. La vague lumineuse se propage depuis les nœuds centraux. Le POC limite le dessin à 3 000 notes et 7 000 liens. Au-delà, il privilégie les sources ayant des liens sortants, puis l’ordre des chemins. Ce sous-ensemble peut omettre des groupes entiers.
+- Le mode Graph vérifie les relations cinq secondes après ouverture ou après la dernière notification `resolved`. Le calcul est réutilisé si les paires et le nombre de notes sont identiques. Le [stockage local du coffre](https://docs.obsidian.md/Reference/TypeScript+API/App/saveLocalStorage) (Obsidian 1.8.7+) conserve uniquement les coordonnées, degrés, temps d’apparition et indices des liens sous `loading-screen:graph-v1`. Aucun fichier de graphe dans le coffre. Le cache reste local après le retour à un autre mode. Sans cache valide, le démarrage utilise Minimal. Sur une version sans cette API, seul l’aperçu Graph est disponible.
+- Au démarrage, le plugin lit le cache sans parcourir le coffre. Le rendu Canvas utilise un Worker avec OffscreenCanvas quand disponible et limite le dessin à 32 images/s et 2,6 mégapixels. La réduction des animations affiche le graphe complet fixe. Les changements de `loadingPluginId` observés dans la liste des plugins activés accélèrent la révélation. Le temps écoulé prend le relais si ce signal interne manque. Le rythme reste indicatif. `onLayoutReady` interrompt le dessin et libère immédiatement l’interface, même avant le premier tracé. La marque `loading-screen:graph-drawn` indique le retour du premier dessin, sans garantie de présentation à l’écran.
+
+### Vérification
+
+Exécutez `node --test test.cjs`. En complément, vérifiez l’aperçu dans le coffre puis comparez plusieurs démarrages à froid en Detailed et en Graph, à ordre de chargement identique. Les mesures en navigateur avec une API Obsidian simulée ne permettent pas de conclure sur le surcoût au démarrage réel.
+
+## Référence V1.1
+
 Loading Screen 1.1.0 personnalise l’écran de démarrage d’Obsidian Desktop. Le mode **Minimal**, activé par défaut, conserve la disposition et les personnalisations de la V1.0. Le WebM par défaut est transparent, muet et lu en boucle. Son canal alpha laisse voir le fond uni, le dégradé ou l’image choisie. Le fond par défaut est noir et le fondu de sortie dure 220 ms quand l’espace de travail est prêt.
 
 ## Installation locale
