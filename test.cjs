@@ -12,6 +12,7 @@ Module._load = function (id, ...args) {
     Modal: class {},
     Notice: class {},
     Scope: class { register() {} },
+    getAllTags: metadata => metadata.tags ?? null,
     normalizePath: path => path.replace(/\\/g, "/")
   };
 };
@@ -57,7 +58,7 @@ function setup(options = {}) {
         return options.noCanvas ? null : {
           setTransform() {}, clearRect() { draws.push({ dots: 0, lines: 0 }); },
           beginPath() {}, moveTo() {}, stroke() {}, fillRect() {}, fill() {},
-          arc() { draws.at(-1).dots++; }, lineTo() { draws.at(-1).lines++; },
+          arc(x, y) { draws.at(-1).dots++; options.center?.(x, y); }, lineTo() { draws.at(-1).lines++; },
           createRadialGradient() { return { addColorStop() {} }; }
         };
       },
@@ -113,6 +114,10 @@ function setup(options = {}) {
     saveLocalStorage(key, value) { graphWrites.push({ key, value }); graph = value; },
     metadataCache: {
       resolvedLinks: options.links ?? {},
+      unresolvedLinks: options.unresolved,
+      getCachedFiles: options.files ? () => { reads++; return options.files; } : undefined,
+      isUserIgnored: path => options.ignored?.includes(path),
+      getCache: path => options.metadata?.[path],
       on(event, cb) { assert.equal(event, "resolved"); resolved = cb; }
     },
     keymap: { pushScope() {}, popScope() {} },
@@ -123,11 +128,13 @@ function setup(options = {}) {
       adapter: {
         getResourcePath(path) { paths.push(path); return "app://local/" + path; },
         read: async path => {
+          if (path === plugin.app.vault.configDir + "/graph.json") return JSON.stringify(options.filters);
           assert.equal(path, plugin.app.vault.configDir + "/community-plugins.json");
           return "\uFEFF" + JSON.stringify(pluginOrder);
         },
         async process(path, update) { pluginOrder = JSON.parse(update(await this.read(path)).replace(/^\uFEFF/, "")); },
-        exists: async path => files.has(path),
+        exists: async path => path === plugin.app.vault.configDir + "/graph.json"
+          ? !!options.filters : files.has(path),
         mkdir: async path => { files.set(path, null); },
         writeBinary: async (path, data) => { files.set(path, data); },
         remove: async path => { files.delete(path); }
@@ -557,6 +564,7 @@ test("Concurrent graph requests share a worker and unloading cancels pending wor
   const h = setup({ ready: true, notes, links });
   await h.plugin.settingsReady;
   const jobs = [h.plugin.prepareGraph(), h.plugin.prepareGraph()];
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(workers.length, 1);
   h.plugin.onunload();
   await Promise.all(jobs.map(job => assert.rejects(job, /cancelled/)));
@@ -610,6 +618,7 @@ test("Graph bounds the number of notes and links before starting the layout work
   const h = setup({ ready: true, notes, links });
   await h.plugin.settingsReady;
   const job = h.plugin.prepareGraph();
+  await new Promise(resolve => setImmediate(resolve));
   const { count, edges } = workers[0].input;
   assert.equal(count, 3000);
   assert.equal(edges.length, 14000);
@@ -618,4 +627,89 @@ test("Graph bounds the number of notes and links before starting the layout work
   await assert.rejects(job, /cancelled/);
   assert.equal(workers[0].stopped, true);
   assert.equal(h.graphWrites.length, 0);
+});
+
+test("Global filters include indexed attachments, tags, bases and canvases while respecting exclusions", async t => {
+  const workers = fakeWorker(t);
+  const filters = { showAttachments: true, showTags: true, showOrphans: true, hideUnresolved: true, search: "" };
+  const h = setup({
+    ready: true, config: ".alternate", filters,
+    files: ["a.md", "b.md", "c.png", "d.canvas", "e.base", "ignored.md", "orphan.md"],
+    ignored: ["ignored.md"],
+    links: {
+      "a.md": { "b.md": 3, "c.png": 1, "ignored.md": 1, "a.md": 1 },
+      "b.md": { "a.md": 1 }, "d.canvas": { "a.md": 1 }, "e.base": { "b.md": 1 }
+    },
+    metadata: {
+      "a.md": { tags: ["#Topic", "#topic"] }, "b.md": { tags: ["#TOPIC"] },
+      "ignored.md": { tags: ["#unrelated"] }
+    },
+    unresolved: { "b.md": { Missing: 3 } }
+  });
+  await h.plugin.settingsReady;
+  await h.plugin.prepareGraph();
+  assert.deepEqual(workers[0].input, { count: 7, edges: [0,1, 0,2, 0,3, 0,6, 1,4, 1,6] });
+  assert.equal(h.graphWrites[0].key, "loading-screen:graph-v2");
+  assert.match(h.plugin.graphInfo, /6 files, 1 tags, 0 unresolved/);
+  await h.plugin.prepareGraph();
+  assert.equal(workers.length, 1);
+  Object.assign(filters, { showTags: false, showAttachments: false, showOrphans: false, hideUnresolved: false });
+  await h.plugin.prepareGraph();
+  assert.deepEqual(workers[1].input, { count: 5, edges: [0,1, 0,2, 1,3, 1,4] });
+  assert.match(h.plugin.graphInfo, /4 files, 0 tags, 1 unresolved/);
+  filters.search = "path:folder";
+  await assert.rejects(h.plugin.prepareGraph(), /native graph search/);
+  assert.equal(h.plugin.readGraph(), null);
+});
+
+test("Canvas uses one scale for both axes in landscape and portrait", async () => {
+  const centers = [];
+  const h = setup({ saved: { displayMode: "graph" }, graph: tinyGraph, reduced: true,
+    center: (x, y) => centers.push([x, y]) });
+  await h.plugin.settingsReady;
+  h.paint();
+  const offsets = () => centers.map(([x, y]) => [Math.round(x - window.innerWidth / 2), Math.round(y - window.innerHeight / 2)]);
+  const first = offsets();
+  assert.deepEqual(first, [[0, 0], [226, 150], [-188, 0]]);
+  centers.length = 0;
+  window.innerWidth = 800;
+  window.innerHeight = 1200;
+  h.events.get("resize")();
+  assert.deepEqual(offsets(), first);
+  h.plugin.onunload();
+});
+
+test("A deterministic disk contains the connected core and isolated nodes without fake links", async t => {
+  fakeWorker(t);
+  const notes = Array.from({ length: 60 }, (_, i) => i + ".md");
+  const links = { "0.md": Object.fromEntries(notes.slice(1, 32).map(path => [path, 1])) };
+  const h = setup({ ready: true, notes, links });
+  await h.plugin.settingsReady;
+  const graph = await h.plugin.prepareGraph();
+  assert.equal(graph.edges.length, 62);
+  const radii = [];
+  let hub;
+  for (let k = 0; k < graph.points.length; k += 4) {
+    const [x, y, degree] = graph.points.slice(k, k + 3);
+    const r = Math.hypot(x, y);
+    assert.ok(r < 0.981);
+    if (!degree) radii.push(r);
+    if (degree === 31) hub = r;
+  }
+  assert.equal(radii.length, 28);
+  assert.ok(hub < Math.min(...radii));
+  assert.ok(Math.max(...radii) - Math.min(...radii) > 0.15);
+  h.plugin.clearGraph();
+  assert.deepEqual(await h.plugin.prepareGraph(), graph);
+});
+
+test("Graph handles empty filters and unload during async graph.json read", async t => {
+  const workers = fakeWorker(t);
+  const h = setup({ ready: true, notes, filters: { showOrphans: false } });
+  await h.plugin.settingsReady;
+  await assert.rejects(h.plugin.prepareGraph(), /No nodes/);
+  const job = h.plugin.prepareGraph();
+  h.plugin.onunload();
+  await assert.rejects(job, /cancelled/);
+  assert.equal(workers.length, 0);
 });

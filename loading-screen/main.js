@@ -1,6 +1,6 @@
 "use strict";
 
-const { Modal, Notice, Plugin, PluginSettingTab, Scope, Setting, normalizePath } = require("obsidian");
+const { Modal, Notice, Plugin, PluginSettingTab, Scope, Setting, getAllTags, normalizePath } = require("obsidian");
 
 const PREFIX = "[Loading Screen]";
 const TIMING_PREFIX = "loading-screen:";
@@ -115,43 +115,92 @@ async function validateMedia(file, type) {
 }
 
 // Graph cache is scoped to this vault by Obsidian, outside the vault's files.
-// Keep the layout bounded even when a generated index links thousands of notes.
-const GRAPH_KEY = "loading-screen:graph-v1";
-const MAX_NOTES = 3000;
+const GRAPH_KEY = "loading-screen:graph-v2";
+const MAX_NODES = 3000;
 const MAX_LINKS = 7000;
 
-function graphInput(app) {
-  const links = app.metadataCache.resolvedLinks;
-  const paths = app.vault.getMarkdownFiles().map(file => file.path).sort();
-  if (!paths.length || !links) throw new Error("No indexed notes available yet.");
-  // Prefer linked sources when sampling a large vault. Never invent connections.
-  let selected = paths;
-  if (paths.length > MAX_NOTES) {
-    const sources = new Set(paths.filter(path => Object.keys(links[path] ?? {}).length));
-    selected = paths.sort((a, b) => Number(sources.has(b)) - Number(sources.has(a))).slice(0, MAX_NOTES);
-  }
-  const ids = new Map(selected.map((path, i) => [path, i]));
-  const pairs = new Set();
-  for (const [path, i] of ids) {
-    for (const dest of Object.keys(links[path] ?? {}).sort()) {
-      const j = ids.get(dest);
-      if (j === undefined || i === j || links[path][dest] <= 0) continue;
-      pairs.add(Math.min(i, j) * MAX_NOTES + Math.max(i, j));
-      if (pairs.size === MAX_LINKS) break;
+async function graphOptions(app) {
+  const { adapter, configDir } = app.vault;
+  const path = normalizePath(configDir + "/graph.json");
+  if (!await adapter.exists(path)) return {};
+  const raw = await adapter.read(path);
+  return JSON.parse(raw.replace(/^\uFEFF/, ""));
+}
+
+function graphInput(app, options) {
+  const cache = app.metadataCache;
+  const links = cache.resolvedLinks;
+  if (!links) throw new Error("No indexed notes available yet.");
+  if (options.search?.trim()) throw new Error("Clear the native graph search before preparing Graph.");
+  // Use the same indexed paths as the global graph, including Canvas and Bases.
+  // Some Obsidian versions do not expose the internal file or exclusion helpers.
+  const paths = cache.getCachedFiles?.() ??
+    (app.vault.getFiles?.() ?? app.vault.getMarkdownFiles()).map(file => file.path);
+  const files = paths.filter(path => (options.showAttachments || /\.(md|canvas|base)$/i.test(path)) &&
+    !cache.isUserIgnored?.(path)).sort();
+  const ids = new Map(files.map((path, i) => [path, i]));
+  const tags = new Map(), missing = new Map();
+  const neighbors = files.map(() => new Set());
+  function extraNode(map, name) {
+    if (!map.has(name)) {
+      map.set(name, neighbors.length);
+      neighbors.push(new Set());
     }
-    if (pairs.size === MAX_LINKS) break;
+    return map.get(name);
   }
+  for (const [path, i] of ids) {
+    const connect = j => {
+      if (j === undefined || i === j) return;
+      neighbors[i].add(j);
+      neighbors[j].add(i);
+    };
+    for (const dest of Object.keys(links[path] ?? {})) {
+      if (links[path][dest] > 0) connect(ids.get(dest));
+    }
+    if (options.showTags) {
+      const metadata = cache.getCache(path);
+      for (const tag of metadata ? getAllTags(metadata) ?? [] : []) {
+        connect(extraNode(tags, tag.toLowerCase()));
+      }
+    }
+    if (!options.hideUnresolved) {
+      for (const name of Object.keys(cache.unresolvedLinks?.[path] ?? {})) {
+        if (!cache.isUserIgnored?.(name)) connect(extraNode(missing, name));
+      }
+    }
+  }
+
+  const visible = neighbors.map((_, i) => i).filter(i => options.showOrphans !== false || neighbors[i].size);
+  if (!visible.length) throw new Error("No nodes match the native graph filters.");
+  // Above the safety limit retain hubs and their busiest neighbours first.
+  if (visible.length > MAX_NODES) visible.sort((a, b) => neighbors[b].size - neighbors[a].size);
+  const selected = visible.slice(0, MAX_NODES);
+  const index = new Map(selected.map((id, i) => [id, i]));
   const edges = [];
-  for (const pair of [...pairs].sort((a, b) => a - b)) {
-    edges.push(Math.floor(pair / MAX_NOTES), pair % MAX_NOTES);
+  for (const [id, i] of index) {
+    const targets = [];
+    for (const dest of neighbors[id]) {
+      const j = index.get(dest);
+      if (j > i) targets.push(j);
+    }
+    for (const j of targets.sort((a, b) => a - b)) {
+      edges.push(i, j);
+      if (edges.length === MAX_LINKS * 2) break;
+    }
+    if (edges.length === MAX_LINKS * 2) break;
   }
-  return { count: selected.length, edges };
+  const totalLinks = neighbors.reduce((sum, row) => sum + row.size, 0) / 2;
+  const info = {
+    files: visible.length - tags.size - missing.size, tags: tags.size, unresolved: missing.size,
+    nodes: visible.length, links: totalLinks, shown: selected.length, drawn: edges.length / 2
+  };
+  return { input: { count: selected.length, edges }, info };
 }
 
 function validGraph(graph) {
   // Flat [x, y, degree, birth] tuples, with coordinates in [-1, 1].
   const { points, edges } = graph ?? {};
-  if (!Array.isArray(points) || !points.length || points.length % 4 || points.length > MAX_NOTES * 4 ||
+  if (!Array.isArray(points) || !points.length || points.length % 4 || points.length > MAX_NODES * 4 ||
       !Array.isArray(edges) || edges.length % 2 || edges.length > MAX_LINKS * 2) return false;
   const n = points.length / 4;
   for (let i = 0; i < points.length; i += 4) {
@@ -207,85 +256,87 @@ function layoutGraph({ count, edges }) {
     }
   }
 
-  // Spring forces on real edges, sampled long-range repulsion and an exact
-  // short-range pass in neighbouring grid cells to keep leaves apart.
+  // Start all components in the same disk. Isolates participate in repulsion
+  // and centering, so they settle in gaps instead of forming a separate ring.
   const n = linked.length;
-  const samples = Math.min(42, n);
-  const next = new Int32Array(count);
-  const grid = new Map();
-  for (let step = 0; step < 190 && n; step++) {
-    grid.clear();
-    const cool = (1 - step / 190) ** 1.4;
-    for (const i of linked) {
-      dx[i] = -x[i] * 0.035;
-      dy[i] = -y[i] * 0.035;
-      for (let k = 0; k < samples; k++) {
-        const j = linked[n === samples ? k : Math.floor(random() * n)];
-        const u = x[i] - x[j], v = y[i] - y[j];
-        const f = 0.28 * n / samples / (3 + u*u + v*v);
-        dx[i] += u * f;
-        dy[i] += v * f;
-      }
-      const cell = Math.floor(x[i] / 2) + 65536 * Math.floor(y[i] / 2);
-      for (let r = -1; r <= 1; r++) {
-        for (let c = -1; c <= 1; c++) {
-          let j = grid.get(cell + 65536*r + c);
-          while (j >= 0) {
-            const u = x[i] - x[j], v = y[i] - y[j];
-            const d = u*u + v*v;
-            if (d < 4) {
-              const f = (1.7 / (0.02 + d) - 0.42) * (1 + 0.055 * (adjacent[i].length + adjacent[j].length));
-              dx[i] += u * f; dy[i] += v * f;
-              dx[j] -= u * f; dy[j] -= v * f;
-            }
-            j = next[j];
-          }
-        }
-      }
-      next[i] = grid.get(cell) ?? -1;
-      grid.set(cell, i);
+  const isolates = order.slice(n);
+  const reach = 1.65 * Math.sqrt(count);
+  isolates.forEach((i, k) => {
+    const radius = reach * Math.sqrt((n + k) / count);
+    x[i] = Math.cos(2.4 * k) * radius;
+    y[i] = Math.sin(2.4 * k) * radius;
+    birth[i] = !n && !k ? 0 : random() * 0.85;
+  });
+  const degree = adjacent.map(row => row.length);
+  const mass = degree.map(d => 1 + Math.sqrt(d) * 0.55);
+  const vx = new Float64Array(count), vy = new Float64Array(count);
+  const gravity = degree.map(d => 0.115 * (1 + (d ? 0.32 * Math.sqrt(d) : random() * 0.52)));
+  // Bound the work on a large graph while allowing small components to settle.
+  const steps = Math.max(60, Math.min(130, Math.round(6400000 / (count ** 1.5))));
+  for (let step = 0; step < steps; step++) {
+    const cool = (1 - step / steps) ** 1.3;
+    for (let i = 0; i < count; i++) {
+      const pull = gravity[i];
+      dx[i] = -x[i] * pull;
+      dy[i] = -y[i] * pull;
     }
+    // Symmetric pair forces avoid both directional sampling bias and drift.
+    for (let i = 0; i < count; i++) {
+      let fx = 0, fy = 0;
+      for (let j = 0; j < i; j++) {
+        const u = x[i] - x[j], v = y[i] - y[j];
+        const f = 0.31 / (0.05 + u*u + v*v);
+        fx += u*f; fy += v*f;
+        dx[j] -= u*f; dy[j] -= v*f;
+      }
+      dx[i] += fx; dy[i] += fy;
+    }
+    // Keep leaves near their parent and soften springs between busy hubs.
     for (let k = 0; k < edges.length; k += 2) {
       const i = edges[k], j = edges[k+1];
       const u = x[j] - x[i], v = y[j] - y[i];
-      const f = 0.65 * (1 - 1.2 / Math.sqrt(0.01 + u*u + v*v)) /
-        Math.sqrt(Math.min(adjacent[i].length, adjacent[j].length));
+      const rest = 2.4 + 0.35 * (mass[i] + mass[j]);
+      const f = 1.25 * (1 - rest / Math.sqrt(0.01 + u*u + v*v)) /
+        Math.sqrt(Math.min(degree[i], degree[j]));
       dx[i] += u*f; dy[i] += v*f;
       dx[j] -= u*f; dy[j] -= v*f;
     }
-    for (const i of linked) {
-      const speed = Math.min(0.18 / Math.sqrt(adjacent[i].length), 1.6 / (Math.hypot(dx[i], dy[i]) + 0.001));
-      x[i] += dx[i] * speed * cool;
-      y[i] += dy[i] * speed * cool;
+    for (let i = 0; i < count; i++) {
+      const speed = cool * Math.min(0.28 / mass[i], 1.8 / (Math.hypot(dx[i], dy[i]) + 0.001));
+      vx[i] = 0.68 * vx[i] + dx[i] * speed;
+      vy[i] = 0.68 * vy[i] + dy[i] * speed;
+      x[i] += vx[i];
+      y[i] += vy[i];
     }
   }
 
-  // Rank births so a long chain cannot hide the rest of the vault.
   linked.sort((a, b) => birth[a] - birth[b]);
-  const spanX = Math.max(0.01, ...x) - Math.min(-0.01, ...x);
-  const spanY = Math.max(0.01, ...y) - Math.min(-0.01, ...y);
-  const midX = (Math.max(...x) + Math.min(...x)) / 2;
-  const midY = (Math.max(...y) + Math.min(...y)) / 2;
-  const scale = 1.78 / Math.max(spanX, spanY);
-  linked.forEach((i, k) => {
-    x[i] = (x[i] - midX) * scale;
-    y[i] = (y[i] - midY) * scale;
-    birth[i] = 0.88 * k / n;
-  });
-  // Dense clusters can have several hubs with almost identical neighbours.
-  // Relax collisions at the reference display scale after normalisation.
-  const radii = adjacent.map(row => (2.1 + Math.min(8, Math.sqrt(row.length) * 0.79)) *
+  linked.forEach((i, k) => { birth[i] = 0.88 * k / n; });
+  function fitDisk() {
+    let radius = 0.01;
+    for (let i = 0; i < count; i++) radius = Math.max(radius, Math.hypot(x[i], y[i]));
+    for (let i = 0; i < count; i++) {
+      x[i] *= 0.98 / radius;
+      y[i] *= 0.98 / radius;
+    }
+  }
+  fitDisk();
+  // Relax collisions at a reference radius of 400 pixels. The two axes
+  // use the same scale here and in the painter, regardless of window shape.
+  const radii = degree.map(d => (2.1 + Math.min(8, Math.sqrt(d) * 0.79)) *
     Math.min(1.6, Math.max(0.75, Math.sqrt(900 / count))));
-  for (let pass = 0; pass < 18; pass++) {
+  const next = new Int32Array(count);
+  const grid = new Map();
+  for (let pass = 0; pass < 28; pass++) {
     grid.clear();
-    for (const i of linked) {
-      const cell = Math.floor(x[i] * 600 / 34) + 128 * Math.floor(y[i] * 390 / 34);
+    for (const i of order) {
+      const cell = Math.floor(x[i] * 400 / 34) + 128 * Math.floor(y[i] * 400 / 34);
       for (let r = -1; r <= 1; r++) {
         for (let c = -1; c <= 1; c++) {
           let j = grid.get(cell + 128*r + c);
           while (j >= 0) {
             const u = x[i] - x[j], v = y[i] - y[j];
-            const d = Math.sqrt((600*u)**2 + (390*v)**2);
+            const d = 400 * Math.sqrt(u*u + v*v);
             if (d > 0 && d < radii[i] + radii[j]) {
               const shift = 0.5 * ((radii[i] + radii[j]) / d - 1);
               x[i] += u*shift; y[i] += v*shift;
@@ -299,18 +350,11 @@ function layoutGraph({ count, edges }) {
       grid.set(cell, i);
     }
   }
-  const extent = Math.max(1, ...x, ...y, -Math.min(...x), -Math.min(...y));
+  fitDisk();
   const points = [];
   const round = value => Math.round(value * 10000) / 10000;
   for (let i = 0; i < count; i++) {
-    if (birth[i] < 0) {
-      const angle = i * 2.4;
-      const radius = n ? 0.64 + random() * 0.36 : Math.sqrt(i / count);
-      x[i] = radius * Math.cos(angle);
-      y[i] = radius * Math.sin(angle);
-      birth[i] = !n && !i ? 0 : random() * 0.85;
-    }
-    points.push(round(x[i] / extent), round(y[i] / extent), adjacent[i].length, round(birth[i]));
+    points.push(round(x[i]), round(y[i]), degree[i], round(birth[i]));
   }
   return { points, edges };
 }
@@ -343,22 +387,21 @@ function graphPainter(canvas, graph, settings) {
     canvas.height = Math.round(height * ratio);
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     unit = size * Math.min(1.6, Math.max(0.45, Math.min(width, height) / 850));
-    const sx = Math.min(width * 0.46, height * 0.76);
-    const sy = Math.min(height * 0.46, width * 0.76);
+    const scale = 0.47 * Math.min(width, height);
     for (let i = 0; i < px.length; i++) {
-      px[i] = width / 2 + points[i*4] * sx;
-      py[i] = height / 2 + points[i*4+1] * sy;
+      px[i] = width / 2 + points[i*4] * scale;
+      py[i] = height / 2 + points[i*4+1] * scale;
     }
   }
 
   return ({ progress, w, h, dpr }) => {
     if (w !== width || h !== height) resize(w, h, dpr);
     ctx.clearRect(0, 0, width, height);
-    ctx.lineWidth = Math.max(0.65, unit * 0.85);
+    ctx.lineWidth = Math.max(0.78, unit * 0.95);
     for (let pass = 0; pass <= 1; pass++) {
       ctx.beginPath();
       ctx.strokeStyle = pass ? (light ? "#6536ac" : "#b7f4ff") : "rgb(" + ink + ")";
-      ctx.globalAlpha = pass ? 0.76 : 0.26;
+      ctx.globalAlpha = pass ? 0.81 : 0.36;
       for (let k = 0; k < edges.length; k += 2) {
         let a = edges[k], b = edges[k+1];
         if (points[4*a+3] > points[4*b+3]) [a, b] = [b, a];
@@ -381,7 +424,7 @@ function graphPainter(canvas, graph, settings) {
       const degree = points[i*4+2];
       const flash = Math.max(0, 1 - age / 0.12);
       const alpha = Math.min(1, age * 32);
-      const radius = (degree ? 1.6 + Math.min(8, Math.sqrt(degree) * 0.79) : 1.45) * unit;
+      const radius = (degree ? 1.6 + Math.min(8, Math.sqrt(degree) * 0.79) : 1.75) * unit;
       const r = radius * (1 + 0.52 * flash) * alpha;
       const x = px[i], y = py[i];
       const color = colors[degree >= 35 ? 3 : degree >= 9 ? 2 : degree >= 2 ? 1 : 0];
@@ -400,7 +443,7 @@ function graphPainter(canvas, graph, settings) {
         ctx.arc(x, y, radius * (4 - flash * 3), 0, 2 * Math.PI);
         ctx.stroke();
       }
-      ctx.globalAlpha = alpha * (degree ? 1 : 0.52);
+      ctx.globalAlpha = alpha * (degree ? 1 : 0.64);
       ctx.fillStyle = flash > 0.55 && !light ? "#fff" : color;
       ctx.beginPath();
       ctx.arc(x, y, r, 0, 2 * Math.PI);
@@ -588,8 +631,9 @@ class LoadingScreenSettings extends PluginSettingTab {
       .addDropdown(dropdown => dropdown.addOptions({ minimal: "Minimal", detailed: "Detailed", graph: "Graph (experimental)" })
         .setValue(values.displayMode).onChange(value => update("displayMode", value, true)));
     if (values.displayMode === "graph") {
-      control("Vault graph", "Open preview to prepare the next startup now. Without a local layout, Minimal plays once. Graph keeps your animation file for other modes.");
+      control("Vault graph", "Uses saved global graph filters. Open preview to prepare the next startup. Without a local layout, Minimal plays instead.");
     }
+    if (plugin.graphInfo) control("Last graph preview or refresh", plugin.graphInfo);
 
     heading("Background");
     new Setting(containerEl).setName("Background type").addDropdown(dropdown => dropdown
@@ -611,9 +655,13 @@ class LoadingScreenSettings extends PluginSettingTab {
     slider("Vertical position", "vertical", 0, 100, 1, "%");
     slider("Fade-out duration", "fadeMs", 0, 2000, 1, " ms");
 
-    control("Preview", "Shows the full-screen result. Click or press Escape to test the fade-out.")
+    const preview = control("Preview", "Shows the full-screen result. Click or press Escape to test the fade-out.")
       .addButton(button => button.setButtonText("Open preview").onClick(() => {
-        void this.perform(() => plugin.preview(containerEl.ownerDocument));
+        void this.perform(async () => {
+          if (values.displayMode === "graph") preview.setDesc("Preparing the local graph…");
+          await plugin.preview(containerEl.ownerDocument);
+          if (values.displayMode === "graph" && plugin.graphInfo) preview.setDesc(plugin.graphInfo);
+        });
       }));
     control("Reset settings", "Restores the original look and removes imported files from Loading Screen.")
       .addButton(button => button.setButtonText("Reset…").onClick(() => {
@@ -729,7 +777,32 @@ module.exports = class LoadingScreen extends Plugin {
   async prepareGraph() {
     if (!this.active || !this.app.workspace.layoutReady) throw new Error("Wait until the workspace is ready.");
     if (this.graphJob) return this.graphJob;
-    const input = graphInput(this.app);
+    const job = {};
+    this.cancelGraph = () => { job.cancelled = true; };
+    this.graphJob = this.refreshGraph(job);
+    try {
+      return await this.graphJob;
+    } finally {
+      this.graphJob = null;
+      this.cancelGraph = null;
+    }
+  }
+
+  async refreshGraph(job) {
+    const options = await graphOptions(this.app);
+    if (!this.active || job.cancelled) throw new Error("Graph calculation cancelled.");
+    let data;
+    try {
+      data = graphInput(this.app, options);
+    } catch (error) {
+      // Do not display a previous, less restrictive graph after a filter change.
+      this.clearGraph();
+      throw error;
+    }
+    const { input, info } = data;
+    this.graphInfo = info.files + " files, " + info.tags + " tags, " + info.unresolved + " unresolved. " +
+      info.shown + "/" + info.nodes + " nodes and " + info.drawn + "/" + info.links + " links shown.";
+    this.log(this.graphInfo);
     const cached = this.readGraph();
     if (cached && input.count * 4 === cached.points.length && sameOrder(input.edges, cached.edges)) return cached;
 
@@ -739,7 +812,7 @@ module.exports = class LoadingScreen extends Plugin {
     let worker, timer;
     try {
       worker = new Worker(url);
-      this.graphJob = new Promise((resolve, reject) => {
+      const graph = await new Promise((resolve, reject) => {
         this.cancelGraph = () => reject(new Error("Graph calculation cancelled."));
         timer = window.setTimeout(this.cancelGraph, 15000);
         worker.onerror = () => reject(new Error("Graph worker unavailable."));
@@ -758,16 +831,19 @@ module.exports = class LoadingScreen extends Plugin {
         };
         worker.postMessage(input);
       });
-      const graph = await this.graphJob;
-      this.log("Graph prepared: " + input.count + " notes, " + input.edges.length / 2 +
+      this.log("Graph prepared: " + input.count + " nodes, " + input.edges.length / 2 +
         " links in " + Math.round(performance.now() - start) + " ms");
       return graph;
     } finally {
-      this.graphJob = this.cancelGraph = null;
       worker?.terminate();
       window.clearTimeout(timer);
       URL.revokeObjectURL(url);
     }
+  }
+
+  clearGraph() {
+    this.graphInfo = null;
+    try { this.app.saveLocalStorage?.(GRAPH_KEY, null); } catch { console.warn(PREFIX, "Graph cache unavailable."); }
   }
 
   get directory() {
@@ -887,7 +963,7 @@ module.exports = class LoadingScreen extends Plugin {
       const { backgroundFile, animationFile } = this.settings;
       await this.commit({ ...DEFAULTS });
       this.cancelGraph?.();
-      try { this.app.saveLocalStorage?.(GRAPH_KEY, null); } catch { console.warn(PREFIX, "Graph cache unavailable."); }
+      this.clearGraph();
       await this.deleteMedia(backgroundFile);
       await this.deleteMedia(animationFile);
     });
