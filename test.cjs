@@ -9,6 +9,25 @@ Module._load = function (id, ...args) {
   return {
     Plugin: class {},
     PluginSettingTab: class {},
+    Setting: class {
+      constructor(container) { this.rows = container.rows; }
+      setName(name) { this.rows.set(name, this); return this; }
+      setHeading() { return this; }
+      setDesc(text) { this.description = text; return this; }
+      setLimits() { return this; }
+      setDynamicTooltip() { return this; }
+      setDisabled() { return this; }
+      setButtonText() { return this; }
+      addOptions() { return this; }
+      setValue(value) { this.value = value; return this; }
+      onChange(change) { this.change = change; return this; }
+      onClick(click) { this.click = click; return this; }
+      addToggle(fn) { return fn(this); }
+      addSlider(fn) { return fn(this); }
+      addDropdown(fn) { return fn(this); }
+      addButton(fn) { fn(this); return this; }
+      addColorPicker(fn) { return fn(this); }
+    },
     Modal: class {},
     Notice: class {},
     Scope: class { register() {} },
@@ -33,6 +52,8 @@ function setup(options = {}) {
   const writes = [];
   let graph = options.graph;
   const graphWrites = [];
+  const paceWrites = [];
+  const vaultEvents = new Map();
   let resolved;
   let command;
   let reads = 0;
@@ -57,8 +78,10 @@ function setup(options = {}) {
       getContext() {
         return options.noCanvas ? null : {
           setTransform() {}, clearRect() { draws.push({ dots: 0, lines: 0 }); },
-          beginPath() {}, moveTo() {}, stroke() {}, fillRect() {}, fill() {},
-          arc(x, y) { draws.at(-1).dots++; options.center?.(x, y); }, lineTo() { draws.at(-1).lines++; },
+          beginPath() {}, moveTo() {}, stroke() { options.stroke?.(this.strokeStyle, this.globalAlpha); },
+          fillRect() {}, fill() { options.fill?.(this.fillStyle, this.radius); },
+          arc(x, y, radius) { this.radius = radius; draws.at(-1).dots++; options.center?.(x, y); },
+          lineTo() { draws.at(-1).lines++; },
           createRadialGradient() { return { addColorStop() {} }; }
         };
       },
@@ -110,8 +133,12 @@ function setup(options = {}) {
   plugin.manifest = { ...manifest, dir: options.dir };
   plugin.app = {
     workspace,
-    loadLocalStorage: () => graph,
-    saveLocalStorage(key, value) { graphWrites.push({ key, value }); graph = value; },
+    loadLocalStorage: key => key === "loading-screen:pace-v1" ? options.pace : graph,
+    saveLocalStorage(key, value) {
+      if (key === "loading-screen:pace-v1") return paceWrites.push(value);
+      graphWrites.push({ key, value });
+      graph = value;
+    },
     metadataCache: {
       resolvedLinks: options.links ?? {},
       unresolvedLinks: options.unresolved,
@@ -123,6 +150,8 @@ function setup(options = {}) {
     keymap: { pushScope() {}, popScope() {} },
     plugins: { enabledPlugins: enabled },
     vault: {
+      on(name, callback) { vaultEvents.set(name, callback); return { name }; },
+      offref(ref) { vaultEvents.delete(ref.name); },
       getMarkdownFiles() { reads++; return (options.notes ?? []).map(path => ({ path })); },
       configDir: options.config ?? ".obsidian",
       adapter: {
@@ -153,7 +182,7 @@ function setup(options = {}) {
   plugin.onload();
   return {
     plugin, paths, files, writes, timers, events, roots, enabled, tab, frames,
-    draws, graphWrites, command, resolved, reads: () => reads,
+    draws, graphWrites, command, resolved, reads: () => reads, paceWrites, vaultEvents,
     paint(time = 0) {
       for (const [id, callback] of [...frames]) {
         frames.delete(id);
@@ -712,4 +741,185 @@ test("Graph handles empty filters and unload during async graph.json read", asyn
   h.plugin.onunload();
   await assert.rejects(job, /cancelled/);
   assert.equal(workers.length, 0);
+});
+
+function graduatedGraph(count = 1000) {
+  const points = [];
+  for (let i = 0; i < count; i++) points.push(0, 0, 0, 0.88 * i / count);
+  return { points, edges: [] };
+}
+
+test("A 28 second startup follows plugins, file discovery, metadata and workspace without an early plateau", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const h = setup({ saved: { ...graphSettings, graphDetails: true }, graph: graduatedGraph(),
+    pace: { duration: 25000, files: 100, share: 0.55 } });
+  const manager = h.plugin.app.plugins;
+  manager.plugins = {};
+  manager.manifests = { b: { name: "Slow plugin" } };
+  manager.loadingPluginId = "b";
+  await h.plugin.settingsReady;
+  const { status, canvas, overlay } = h.plugin.screen;
+  assert.equal(status.textContent, "Loading plugin: Slow plugin");
+  assert.equal(overlay.children[1].children[0], canvas);
+  const advance = ms => {
+    now = ms;
+    h.paint(ms);
+    return h.draws.at(-1).dots;
+  };
+  const counts = [advance(0), advance(3000), advance(8000), advance(14000)];
+  assert.ok(counts[3] < 400, "A slow first plugin must not reveal most of the graph");
+  manager.loadingPluginId = null;
+  manager.plugins.c = {};
+  counts.push(advance(15000));
+  assert.equal(status.textContent, "Loading Obsidian…");
+  h.plugin.app.metadataCache.preloadPromise = Promise.resolve();
+  counts.push(advance(16000));
+  assert.equal(status.textContent, "Loading vault and metadata…");
+  for (let i = 0; i < 80; i++) h.vaultEvents.get("create")({ path: "not retained.md" });
+  counts.push(advance(19000));
+  h.plugin.app.metadataCache.initialized = true;
+  counts.push(advance(21000));
+  assert.equal(status.textContent, "Restoring workspace…");
+  h.resolved();
+  counts.push(advance(23000));
+  h.plugin.app.workspace.initialized = true;
+  counts.push(advance(25000), advance(28000));
+  assert.ok(counts.every((v, i) => v < 1000 && (!i || v > counts[i-1])), counts.join(", "));
+  assert.ok(counts.at(-1) > 880);
+  assert.equal(canvas.transition.timing.iterations, Infinity);
+  h.ready();
+  assert.equal(status.textContent, "Workspace ready");
+  assert.equal(canvas.transition.canceled, true);
+  assert.equal(overlay.style.pointerEvents, "none");
+  assert.equal(h.frames.size + h.vaultEvents.size, 0);
+  assert.equal(h.paceWrites.length, 0);
+  h.runTimer(0);
+  assert.deepEqual(Object.keys(h.paceWrites[0]).sort(), ["duration", "files", "share"]);
+  assert.equal(h.paceWrites[0].files, 80);
+  assert.equal(h.paceWrites[0].duration, 26050);
+  h.runTimer(250);
+  h.plugin.onunload();
+});
+
+test("Time fallback learns from the vault, keeps revealing after 20s, and ignores corrupt samples", async () => {
+  const traces = [];
+  for (const pace of [{ duration: 20000 }, { duration: 2500 }, { duration: Infinity, files: -1 }, null]) {
+    const h = setup({ graph: graduatedGraph(), saved: graphSettings, pace });
+    delete h.plugin.app.plugins;
+    await h.plugin.settingsReady;
+    for (const ms of [0, 1000, 5000, 10000, 20000, 40000]) h.paint(ms);
+    const trace = h.draws.map(d => d.dots);
+    assert.ok(trace[5] > trace[4] && trace[4] > trace[3] && trace[5] < 1000);
+    traces.push(trace);
+    h.events.get("keydown")({ key: "Escape" });
+    assert.equal(h.vaultEvents.size + h.frames.size, 0);
+    h.runTimer(250);
+    assert.equal(h.paceWrites.length + h.timers.size, 0);
+  }
+  assert.ok(traces[0][1] < traces[1][1]);
+  assert.deepEqual(traces[2], traces[3]);
+});
+
+test("Graph overrides style all five degrees, scale nodes independently and hide all links at zero", async () => {
+  const graph = graduatedGraph(40);
+  graph.edges = [0, 1];
+  [0,1,2,9,35].forEach((degree, i) => { graph.points[4*i+2] = degree; });
+  const colors = ["#122334", "#235689", "#abc123", "#33beef", "#1122ef"];
+  const saved = { ...graphSettings, graphSize: 60, graphNodeSize: 150, graphLinkOpacity: 55,
+    graphIsolated: colors[0], graphLeaf: colors[1], graphBranch: colors[2], graphHub: colors[3],
+    graphCore: colors[4], graphLink: "#012345" };
+  const styles = [], strokes = [];
+  const h = setup({ graph, saved, reduced: true, fill: (...args) => styles.push(args), stroke: (...args) => strokes.push(args) });
+  await h.plugin.settingsReady;
+  assert.equal(h.plugin.screen.canvas.style.width, "60%");
+  assert.equal(h.plugin.settings.size, 77);
+  h.paint();
+  assert.deepEqual(styles.slice(0,5).map(s => s[0]), colors);
+  assert.deepEqual(strokes[0], ["#012345", 0.55]);
+  assert.equal(h.plugin.screen.canvas.transition, undefined);
+  h.plugin.onunload();
+  const normal = [];
+  const k = setup({ graph, saved: { ...saved, graphNodeSize: 100, graphLinkOpacity: 0 },
+    reduced: true, fill: (color, radius) => normal.push(radius) });
+  await k.plugin.settingsReady;
+  k.paint();
+  assert.equal(k.draws[0].lines, 0);
+  assert.equal(styles[1][1], normal[1] * 1.5);
+  k.plugin.onunload();
+});
+
+test("Preview uses current Graph settings, generic details, no timing history, and leaves media size untouched", async t => {
+  fakeWorker(t);
+  const h = setup({ ready: true, notes, links, saved: graphSettings });
+  await h.plugin.settingsReady;
+  await h.plugin.updateSettings({ graphSize: 65, graphDetails: true, graphLinkOpacity: 0, graphHub: "#0033ff" });
+  await h.plugin.preview();
+  const { status, canvas } = h.plugin.screen;
+  assert.equal(canvas.style.width, "65%");
+  assert.equal(status.textContent, "Loading Obsidian…");
+  assert.equal(h.vaultEvents.size, 0);
+  h.paint(0);
+  h.paint(5500);
+  assert.equal(h.draws.at(-1).lines, 0);
+  assert.equal(h.frames.size + h.paceWrites.length, 0);
+  await h.plugin.updateSettings({ displayMode: "minimal" });
+  await h.plugin.preview();
+  assert.equal(h.plugin.screen.animation.style.width, "77%");
+  assert.equal(h.plugin.screen.status, undefined);
+  assert.equal(h.writes.at(-1).graphHub, "#0033ff");
+  await h.plugin.resetSettings();
+  assert.equal(h.plugin.settings.graphDetails, false);
+  assert.equal(h.plugin.settings.graphNodeSize, 100);
+  assert.equal(h.plugin.settings.graphHub, null);
+  h.plugin.onunload();
+});
+
+test("Malformed Graph settings are bounded and automatic palette remains available", async () => {
+  const h = setup({ ready: true, saved: { graphNodeSize: 999, graphSize: -5, graphDetails: "true",
+    graphLinkOpacity: Infinity, graphLink: "red", graphCore: "#ff0000" } });
+  await h.plugin.settingsReady;
+  const s = h.plugin.settings;
+  assert.equal(s.graphNodeSize, 200);
+  assert.equal(s.graphSize, 10);
+  assert.equal(s.graphDetails, false);
+  assert.equal(s.graphLinkOpacity, 36);
+  assert.equal(s.graphLink, null);
+  assert.equal(s.graphCore, "#ff0000");
+});
+
+test("Settings tab wires Graph controls to the shared preview and restores only the palette", async t => {
+  fakeWorker(t);
+  const h = setup({ saved: graphSettings, ready: true, notes, links });
+  await h.plugin.settingsReady;
+  const rows = new Map();
+  const refresh = async () => {
+    h.tab.display();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  h.tab.containerEl = { ownerDocument: document, rows, empty() { rows.clear(); } };
+  await refresh();
+  assert.equal(rows.has("Size"), false);
+  assert.equal(rows.get("Graph size").value, 77);
+  assert.equal(rows.get("Core · 35+ links").value, "#ffd9b3");
+  await rows.get("Graph size").change(90);
+  await rows.get("Node size").change(125);
+  await rows.get("Connection opacity").change(45);
+  await rows.get("Connections").change("#abff77");
+  await rows.get("Show loading details").change(true);
+  rows.get("Preview").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.plugin.screen.canvas.style.width, "90%");
+  assert.equal(h.plugin.screen.status.textContent, "Loading Obsidian…");
+  h.plugin.screen.overlay.listeners.get("click")();
+  h.runTimer(250);
+  await rows.get("Automatic colors").click();
+  assert.equal(h.plugin.settings.graphLink, null);
+  assert.equal(h.plugin.settings.graphNodeSize, 125);
+  assert.equal(h.plugin.settings.graphLinkOpacity, 45);
+  await rows.get("Display mode").change("detailed");
+  await refresh();
+  assert.equal(rows.has("Graph size"), false);
+  assert.equal(rows.get("Size").value, 77);
+  h.plugin.onunload();
 });

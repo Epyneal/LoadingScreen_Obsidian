@@ -7,6 +7,15 @@ const TIMING_PREFIX = "loading-screen:";
 const SAFETY_MS = 60_000;
 const MIB = 1024 * 1024;
 const GENERIC_STATUS = "Loading Obsidian…";
+const GRAPH_COLORS = {
+  graphIsolated: "Isolated nodes",
+  graphLeaf: "Leaves · 1 link",
+  graphBranch: "Branches · 2–8 links",
+  graphHub: "Hubs · 9–34 links",
+  graphCore: "Core · 35+ links",
+  graphLink: "Connections"
+};
+const AUTO_COLORS = Object.fromEntries(Object.keys(GRAPH_COLORS).map(key => [key, null]));
 const DEFAULTS = Object.freeze({
   displayMode: "minimal",
   backgroundMode: "solid",
@@ -17,6 +26,11 @@ const DEFAULTS = Object.freeze({
   backgroundFile: null,
   animationFile: null,
   size: 100,
+  graphSize: 100,
+  graphNodeSize: 100,
+  graphLinkOpacity: 36,
+  graphDetails: false,
+  ...AUTO_COLORS,
   horizontal: 50,
   vertical: 50,
   fadeMs: 220
@@ -46,15 +60,19 @@ function readSettings(saved) {
   if (["detailed", "graph"].includes(saved.displayMode)) values.displayMode = saved.displayMode;
   if (["solid", "gradient", "image"].includes(saved.backgroundMode)) values.backgroundMode = saved.backgroundMode;
 
-  for (const key of ["color", "gradientStart", "gradientEnd"]) {
+  for (const key of ["color", "gradientStart", "gradientEnd", ...Object.keys(GRAPH_COLORS)]) {
     if (typeof saved[key] === "string" && /^#[\da-f]{6}$/i.test(saved[key])) values[key] = saved[key];
   }
 
-  const ranges = { angle: [0, 360], size: [10, 100], horizontal: [0, 100], vertical: [0, 100], fadeMs: [0, 2000] };
+  const ranges = { angle: [0, 360], size: [10, 100], horizontal: [0, 100], vertical: [0, 100], fadeMs: [0, 2000],
+    graphSize: [10, 100], graphNodeSize: [25, 200], graphLinkOpacity: [0, 100] };
   for (const [key, [min, max]] of Object.entries(ranges)) {
     if (Number.isFinite(saved[key])) values[key] = Math.min(max, Math.max(min, Math.round(saved[key])));
   }
 
+  // POC 2 shared the size control between the graph and media.
+  if (!Number.isFinite(saved.graphSize)) values.graphSize = values.size;
+  values.graphDetails = saved.graphDetails === true;
   values.backgroundFile = mediaName("background", saved.backgroundFile);
   values.animationFile = mediaName("animation", saved.animationFile);
   return values;
@@ -359,13 +377,7 @@ function layoutGraph({ count, edges }) {
   return { points, edges };
 }
 
-// Reveal edges towards the next note, with a short luminous pulse on arrival.
-function graphPainter(canvas, graph, settings) {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas unavailable.");
-  const { points, edges } = graph;
-  const px = new Float32Array(points.length / 4);
-  const py = new Float32Array(px.length);
+function graphPalette(settings) {
   const brightness = color => {
     const rgb = parseInt(color.slice(1), 16);
     return 0.299 * (rgb >> 16) + 0.587 * ((rgb >> 8) & 255) + 0.114 * (rgb & 255);
@@ -373,9 +385,22 @@ function graphPainter(canvas, graph, settings) {
   const light = settings.backgroundMode === "gradient"
     ? brightness(settings.gradientStart) + brightness(settings.gradientEnd) > 310
     : settings.backgroundMode === "solid" && brightness(settings.color) > 155;
-  const colors = light ? ["#5d4a90", "#44369f", "#095477", "#922458"]
-    : ["#baa1f6", "#d4c6ff", "#83eaf4", "#ffd9b3"];
-  const ink = light ? "58,36,124" : "174,153,252";
+  const defaults = light ? ["#5d4a90", "#5d4a90", "#44369f", "#095477", "#922458", "#3a247c"]
+    : ["#baa1f6", "#baa1f6", "#d4c6ff", "#83eaf4", "#ffd9b3", "#ae99fc"];
+  const colors = Object.keys(GRAPH_COLORS).map((key, i) => settings[key] ?? defaults[i]);
+  return { colors, light, pulse: light ? "#6536ac" : "#b7f4ff" };
+}
+
+// Reveal edges towards the next note, with a short luminous pulse on arrival.
+function graphPainter(canvas, graph, settings) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas unavailable.");
+  const { points, edges } = graph;
+  const px = new Float32Array(points.length / 4);
+  const py = new Float32Array(px.length);
+  const appeared = new Float64Array(px.length).fill(-1);
+  const { colors, light, pulse } = settings.palette;
+  const opacity = settings.graphLinkOpacity / 100;
   const size = Math.min(1.6, Math.max(0.75, Math.sqrt(900 / px.length)));
   let width, height, unit;
 
@@ -394,14 +419,14 @@ function graphPainter(canvas, graph, settings) {
     }
   }
 
-  return ({ progress, w, h, dpr }) => {
+  return ({ progress, elapsed, w, h, dpr }) => {
     if (w !== width || h !== height) resize(w, h, dpr);
     ctx.clearRect(0, 0, width, height);
     ctx.lineWidth = Math.max(0.78, unit * 0.95);
-    for (let pass = 0; pass <= 1; pass++) {
+    for (let pass = 0; opacity && pass <= 1; pass++) {
       ctx.beginPath();
-      ctx.strokeStyle = pass ? (light ? "#6536ac" : "#b7f4ff") : "rgb(" + ink + ")";
-      ctx.globalAlpha = pass ? 0.81 : 0.36;
+      ctx.strokeStyle = pass ? pulse : colors[5];
+      ctx.globalAlpha = pass ? Math.min(1, opacity * 2.25) : opacity;
       for (let k = 0; k < edges.length; k += 2) {
         let a = edges[k], b = edges[k+1];
         if (points[4*a+3] > points[4*b+3]) [a, b] = [b, a];
@@ -419,15 +444,18 @@ function graphPainter(canvas, graph, settings) {
     }
 
     for (let i = 0; i < px.length; i++) {
-      const age = progress - points[i*4+3];
-      if (age <= 0) continue;
+      const birth = points[i*4+3];
+      if (progress <= birth) continue;
+      if (appeared[i] < 0) appeared[i] = elapsed;
+      // Let the arrival flash decay even if the current phase stalls.
+      const age = Math.max(progress - birth, (elapsed - appeared[i]) / 5200);
       const degree = points[i*4+2];
       const flash = Math.max(0, 1 - age / 0.12);
       const alpha = Math.min(1, age * 32);
-      const radius = (degree ? 1.6 + Math.min(8, Math.sqrt(degree) * 0.79) : 1.75) * unit;
+      const radius = (degree ? 1.6 + Math.min(8, Math.sqrt(degree) * 0.79) : 1.75) * unit * settings.graphNodeSize / 100;
       const r = radius * (1 + 0.52 * flash) * alpha;
       const x = px[i], y = py[i];
-      const color = colors[degree >= 35 ? 3 : degree >= 9 ? 2 : degree >= 2 ? 1 : 0];
+      const color = colors[degree >= 35 ? 4 : degree >= 9 ? 3 : degree >= 2 ? 2 : degree];
       if (degree >= 9 || (degree && flash > 0)) {
         const glow = ctx.createRadialGradient(x, y, 0, x, y, r * 4.5);
         glow.addColorStop(0, color);
@@ -465,21 +493,95 @@ function paintWorker(createPainter) {
   };
 }
 
-function animateGraph(screen, graph, settings, manager, fail) {
+const PACE_KEY = "loading-screen:pace-v1";
+
+// Obsidian 1.15 loads community plugins sequentially, then discovers files,
+// initializes metadata and restores the workspace. These are milestones,
+// not a completion percentage. Never scan the vault or wait for a milestone.
+function startupPace(app, pluginId, nodeCount) {
+  const { plugins, metadataCache, workspace, vault } = app;
+  const enabled = plugins?.enabledPlugins;
+  const ids = enabled instanceof Set ? [...enabled] : [];
+  const order = ids.slice(ids.indexOf(pluginId) + 1);
+  let history;
+  try { history = app.loadLocalStorage?.(PACE_KEY); } catch { /* use initial estimates */ }
+  const valid = Number.isFinite(history?.duration) && history.duration >= 100 && history.duration <= SAFETY_MS;
+  const expected = valid ? history.duration : 6000;
+  const share = valid && Number.isFinite(history.share) ? Math.min(0.78, Math.max(0.25, history.share)) : 0.58;
+  const total = valid && Number.isSafeInteger(history.files) && history.files > 0 ? history.files : nodeCount;
+  const start = performance.now();
+  let rank = 0, files = 0, vaultAt, stage = 0, resolved = false;
+  const enterVault = () => {
+    if (vaultAt === undefined) vaultAt = performance.now() - start;
+  };
+  // The vault emits create for existing entries during the initial scan.
+  // No paths or plugin identifiers are retained after this screen closes.
+  const ref = vault.on?.("create", () => { enterVault(); files++; });
+  return {
+    resolved() { resolved = true; },
+    status() {
+      if (workspace.initialized || metadataCache.initialized) return "Restoring workspace…";
+      if (files || metadataCache.preloadPromise) return "Loading vault and metadata…";
+      return GENERIC_STATUS;
+    },
+    target(elapsed) {
+      if (vaultAt === undefined) {
+        if (metadataCache.preloadPromise || metadataCache.initialized || resolved || workspace.initialized) {
+          enterVault();
+        } else {
+          // Also catch plugins instantiated between two animation frames.
+          rank = Math.max(rank, order.indexOf(plugins?.loadingPluginId) + 1);
+          for (let i = order.length - 1; plugins?.plugins && i >= rank; i--) {
+            if (Object.hasOwn(plugins.plugins, order[i])) { rank = i + 1; break; }
+          }
+          if (rank) stage = share * (rank - 0.5) / order.length;
+        }
+      }
+      if (vaultAt !== undefined) {
+        let fraction = 0.46 * Math.min(1, files / Math.max(1, total));
+        if (metadataCache.initialized) fraction = 0.63;
+        if (resolved) fraction = 0.76;
+        if (workspace.initialized) fraction = 0.91;
+        stage = Math.max(stage, share + (1 - share) * fraction);
+      }
+      // Smoothly approach the next milestone on long waits. The final nodes
+      // have birth times near 0.88, so keep some in reserve until dismissal.
+      const time = elapsed / (elapsed + 0.38 * expected);
+      const trackingPlugins = order.length && (plugins?.plugins || plugins?.loadingPluginId);
+      const estimate = stage || trackingPlugins ? 0.83 * stage + 0.17 * time : time;
+      return 0.045 + 0.83 * estimate;
+    },
+    close(ready) {
+      if (ref) vault.offref?.(ref);
+      const elapsed = performance.now() - start;
+      if (!ready || elapsed < 100 || elapsed > SAFETY_MS) return;
+      const duration = valid ? expected * 0.65 + Math.min(expected * 2, elapsed) * 0.35 : elapsed;
+      const measured = vaultAt === undefined ? share : vaultAt / elapsed;
+      return { duration: Math.round(duration), share: share * 0.6 + measured * 0.4, files };
+    }
+  };
+}
+
+function animateGraph(screen, graph, settings, fail) {
   const win = screen.window;
   const canvas = screen.canvas;
   const preview = screen.mode === "preview";
   const reduced = win.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const order = !preview && manager?.enabledPlugins instanceof Set ? [...manager.enabledPlugins] : [];
+  const style = { palette: graphPalette(settings), graphNodeSize: settings.graphNodeSize,
+    graphLinkOpacity: settings.graphLinkOpacity };
+  // A compositor animation can continue across a long task on the UI thread.
+  const pulse = preview || reduced ? null : canvas.animate?.(
+    [{ opacity: 1 }, { opacity: 0.86 }, { opacity: 1 }],
+    { duration: 2800, iterations: Infinity, easing: "ease-in-out" });
   let progress = reduced ? 1 : 0.045;
-  let frame, first, last, milestone = 0;
+  let frame, first, last, elapsed = 0, interval = 1000 / 32;
   let worker, url, fallback, pending, busy = false, drawn = false;
 
   function draw() {
     // Avoid a synchronous layout read after inserting the full-window overlay.
-    const w = Math.max(1, Math.round(win.innerWidth * settings.size / 100));
-    const h = Math.max(1, Math.round(win.innerHeight * settings.size / 100));
-    const data = { progress, w, h, dpr: win.devicePixelRatio || 1 };
+    const w = Math.max(1, Math.round(win.innerWidth * settings.graphSize / 100));
+    const h = Math.max(1, Math.round(win.innerHeight * (screen.status ? 0.9 : 1) * settings.graphSize / 100));
+    const data = { progress, elapsed, w, h, dpr: win.devicePixelRatio || 1 };
     if (worker) {
       // Keep at most one frame in flight, dropping obsolete intermediate frames.
       if (busy) pending = true;
@@ -508,17 +610,14 @@ function animateGraph(screen, graph, settings, manager, fail) {
     if (screen.dismissing) return;
     try {
       first ??= now;
-      if (last === undefined || now - last >= 1000 / 32) {
-        const elapsed = now - first;
+      if (last === undefined || now - last >= interval) {
+        elapsed = now - first;
         if (!reduced) {
           if (preview) progress = Math.min(1, 0.045 + elapsed / 5200);
           else {
-            // The current plugin is a hint, never a percentage or an end signal.
-            const index = order.indexOf(manager?.loadingPluginId);
-            if (index >= 0) milestone = Math.max(milestone, 0.86 * index / order.length);
-            const target = Math.max(milestone, 1 - Math.exp(-elapsed / 1450));
-            progress = Math.min(1, Math.max(progress, target >= 0.99 ? 1 :
-              progress + (target - progress) * Math.min(1, (now - (last ?? now)) / 130)));
+            const gap = Math.max(0, screen.pace.target(elapsed) - progress);
+            progress += gap * (1 - Math.exp(-(now - (last ?? now)) / 95));
+            interval = gap < 0.003 ? 100 : 1000 / 32;
           }
         }
         draw();
@@ -535,6 +634,7 @@ function animateGraph(screen, graph, settings, manager, fail) {
     }
   };
   screen.stopGraph = () => {
+    pulse?.cancel();
     win.cancelAnimationFrame(frame);
     win.removeEventListener("resize", resize);
     if (worker) {
@@ -550,9 +650,9 @@ function animateGraph(screen, graph, settings, manager, fail) {
     worker.onmessage = painted;
     worker.onerror = () => fail(new Error("Graph renderer unavailable."));
     const surface = canvas.transferControlToOffscreen();
-    worker.postMessage({ canvas: surface, graph, settings }, [surface]);
+    worker.postMessage({ canvas: surface, graph, settings: style }, [surface]);
   } else {
-    fallback = graphPainter(canvas, graph, settings);
+    fallback = graphPainter(canvas, graph, style);
   }
   win.addEventListener("resize", resize);
   frame = win.requestAnimationFrame(paint);
@@ -616,8 +716,8 @@ class LoadingScreenSettings extends PluginSettingTab {
     const control = (name, description) => new Setting(containerEl).setName(name).setDesc(description);
     const heading = name => new Setting(containerEl).setName(name).setHeading();
     const update = (key, value, refresh = false) => this.perform(() => plugin.updateSettings({ [key]: value }), refresh);
-    const color = (name, key) => new Setting(containerEl).setName(name)
-      .addColorPicker(picker => picker.setValue(values[key]).onChange(value => update(key, value)));
+    const color = (name, key, initial = values[key]) => new Setting(containerEl).setName(name)
+      .addColorPicker(picker => picker.setValue(initial).onChange(value => update(key, value)));
     const slider = (name, key, min, max, step, unit) => {
       const setting = control(name, values[key] + unit);
       setting.addSlider(input => input.setLimits(min, max, step).setValue(values[key]).setDynamicTooltip()
@@ -648,9 +748,24 @@ class LoadingScreenSettings extends PluginSettingTab {
     }
     if (values.backgroundMode === "image") this.mediaControl("background", "Background image");
 
-    heading("Animation");
-    if (values.displayMode !== "graph") this.mediaControl("animation", "Animation file");
-    slider("Size", "size", 10, 100, 1, "%");
+    if (values.displayMode === "graph") {
+      heading("Graph");
+      slider("Graph size", "graphSize", 10, 100, 1, "%");
+      slider("Node size", "graphNodeSize", 25, 200, 1, "%");
+      control("Show loading details", "Show the current plugin below the graph, as in Detailed.")
+        .addToggle(toggle => toggle.setValue(values.graphDetails).onChange(value => update("graphDetails", value)));
+      const { colors } = graphPalette(values);
+      Object.entries(GRAPH_COLORS).forEach(([key, name], i) => color(name, key, colors[i]));
+      slider("Connection opacity", "graphLinkOpacity", 0, 100, 1, "%");
+      control("Automatic colors", "Restore the original colors for light and dark backgrounds.")
+        .addButton(button => button.setButtonText("Restore colors").onClick(() =>
+          this.perform(() => plugin.updateSettings(AUTO_COLORS), true)));
+      heading("Placement and fade");
+    } else {
+      heading("Animation");
+      this.mediaControl("animation", "Animation file");
+      slider("Size", "size", 10, 100, 1, "%");
+    }
     slider("Horizontal position", "horizontal", 0, 100, 1, "%");
     slider("Vertical position", "vertical", 0, 100, 1, "%");
     slider("Fade-out duration", "fadeMs", 0, 2000, 1, " ms");
@@ -741,7 +856,10 @@ module.exports = class LoadingScreen extends Plugin {
       });
     }
     void this.settingsReady.then(() => this.scheduleGraph());
-    this.registerEvent(this.app.metadataCache.on("resolved", () => this.scheduleGraph()));
+    this.registerEvent(this.app.metadataCache.on("resolved", () => {
+      this.screen?.pace?.resolved();
+      this.scheduleGraph();
+    }));
     this.addCommand({
       id: "preview-graph",
       name: "Preview Graph",
@@ -963,6 +1081,8 @@ module.exports = class LoadingScreen extends Plugin {
       const { backgroundFile, animationFile } = this.settings;
       await this.commit({ ...DEFAULTS });
       this.cancelGraph?.();
+      window.clearTimeout(this.paceTimer);
+      try { this.app.saveLocalStorage?.(PACE_KEY, null); } catch { /* optional timing history */ }
       this.clearGraph();
       await this.deleteMedia(backgroundFile);
       await this.deleteMedia(animationFile);
@@ -1027,14 +1147,16 @@ module.exports = class LoadingScreen extends Plugin {
     }
 
     if (graph) {
+      if (screen.mode === "startup") screen.pace = startupPace(this.app, this.manifest.id, graph.points.length / 4);
       const canvas = screen.canvas = screen.document.createElement("canvas");
       canvas.setAttribute("aria-hidden", "true");
       Object.assign(canvas.style, {
-        position: "absolute", pointerEvents: "none", width: settings.size + "%", height: settings.size + "%",
+        position: "absolute", pointerEvents: "none", width: settings.graphSize + "%", height: settings.graphSize + "%",
         left: settings.horizontal + "%", top: settings.vertical + "%",
         transform: "translate(-" + settings.horizontal + "%, -" + settings.vertical + "%)"
       });
-      overlay.appendChild(canvas);
+      if (settings.graphDetails) this.addStatusLayout(screen, canvas);
+      else overlay.appendChild(canvas);
     } else {
       this.addAnimation(screen, settings);
     }
@@ -1074,14 +1196,14 @@ module.exports = class LoadingScreen extends Plugin {
     screen.keyboardTarget = screen.mode === "preview" ? screen.window : screen.document;
     screen.keyboardTarget.addEventListener("keydown", screen.escape, true);
     screen.watchdog = screen.window.setTimeout(() => this.dismiss(screen, "safety timeout"), SAFETY_MS);
-    if (graph) animateGraph(screen, graph, settings, this.app.plugins, error => this.mediaFailed(screen, error));
+    if (graph) animateGraph(screen, graph, settings, error => this.mediaFailed(screen, error));
     else if (screen.animation.tagName === "VIDEO") screen.animation.play()?.catch(error => this.mediaFailed(screen, error));
   }
 
   addAnimation(screen, settings) {
     const { overlay } = screen;
     const gif = settings.animationFile?.endsWith(".gif");
-    const detailed = settings.displayMode === "detailed";
+    const detailed = settings.displayMode === "detailed" || (settings.displayMode === "graph" && settings.graphDetails);
     const size = detailed ? settings.size * 0.96 : settings.size;
     const animation = screen.document.createElement(gif ? "img" : "video");
     screen.animation = animation;
@@ -1156,7 +1278,7 @@ module.exports = class LoadingScreen extends Plugin {
       const name = typeof id === "string" && Object.hasOwn(manager.manifests ?? {}, id)
         ? manager.manifests[id]?.name : null;
       const message = typeof name === "string" && name.trim()
-        ? "Loading plugin: " + name.trim() : GENERIC_STATUS;
+        ? "Loading plugin: " + name.trim() : screen.pace?.status() ?? GENERIC_STATUS;
       this.setStatus(screen, message);
       screen.statusFrame = screen.window.requestAnimationFrame(update);
     };
@@ -1188,6 +1310,14 @@ module.exports = class LoadingScreen extends Plugin {
   dismiss(screen, reason) {
     if (this.screen !== screen || screen.dismissing) return;
     screen.dismissing = true;
+    screen.overlay.style.pointerEvents = "none";
+    const sample = screen.pace?.close(reason === "layout ready");
+    screen.pace = null;
+    if (sample) {
+      this.paceTimer = window.setTimeout(() => {
+        try { this.app.saveLocalStorage?.(PACE_KEY, sample); } catch { /* optional timing history */ }
+      }, 0);
+    }
     screen.stopGraph?.();
     screen.stopGraph = null;
     if (screen.mode === "startup") {
@@ -1204,7 +1334,6 @@ module.exports = class LoadingScreen extends Plugin {
       this.dispose(screen);
       return;
     }
-    screen.overlay.style.pointerEvents = "none";
     screen.overlay.style.opacity = "0";
     screen.fadeTimer = screen.window.setTimeout(() => this.dispose(screen), screen.fadeMs + 30);
   }
@@ -1212,6 +1341,7 @@ module.exports = class LoadingScreen extends Plugin {
   dispose(screen) {
     if (this.screen !== screen) return;
     this.screen = null;
+    screen.pace?.close(false);
     screen.stopGraph?.();
     screen.window.clearTimeout(screen.watchdog);
     screen.window.clearTimeout(screen.fadeTimer);
@@ -1232,6 +1362,7 @@ module.exports = class LoadingScreen extends Plugin {
 
   onunload() {
     this.active = false;
+    window.clearTimeout(this.paceTimer);
     window.clearTimeout(this.graphTimer);
     this.cancelGraph?.();
     if (this.screen) this.dispose(this.screen);

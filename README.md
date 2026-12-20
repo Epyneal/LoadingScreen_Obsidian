@@ -1,16 +1,39 @@
 # Loading Screen
 
-## Graph · POC 2 sur la base 1.1.0
+## Graph · POC 3 sur la base 1.1.0
 
 Dans la palette de commandes, **Loading Screen: Preview Graph** calcule et rejoue le graphe du coffre en cinq secondes environ, quel que soit le mode sélectionné. Cliquez ou appuyez sur Échap pour fermer. Pour utiliser le graphe au démarrage, sélectionnez **Paramètres → Loading Screen → Display mode → Graph (experimental)**. **Open preview** permet également de préparer le cache immédiatement. Les fonds, la taille, la position et le fondu restent réglables. Le média de la V1.1 reste disponible en revenant à Minimal ou Detailed.
 
 Pour tester la branche sur une installation 1.1.0, sauvegardez le dossier du plugin hors du coffre, puis remplacez uniquement `main.js`. Le manifeste et le WebM restent ceux de la 1.1.0. Pour recharger le code sans redémarrage, désactivez et réactivez Loading Screen. Vérifiez ensuite sa position sous **Load order** car cette manipulation peut le placer en dernier. Pour revenir à la version initiale, sélectionnez votre mode précédent et restaurez le `main.js` sauvegardé, puis rechargez le plugin. **Reset settings** supprime aussi les imports et ne convient pas à ce retour arrière.
 
+### Rythme du démarrage
+
+Le POC 2 appliquait une courbe temporelle qui pouvait révéler les derniers nœuds en environ trois secondes. Le dessin s’arrêtait vers 6,7 secondes, même si le coffre était encore en cours d’ouverture.
+
+Le POC 3 estime l’avancement à partir des plugins observés, de l’arrivée des fichiers et dossiers ([événement create du coffre](https://docs.obsidian.md/Reference/TypeScript+API/Vault/on('create'))), de l’initialisation et de la résolution des métadonnées, puis de la restauration de l’espace de travail. L’ordre, le plugin en cours et certains indicateurs d’initialisation sont internes à Obsidian et peuvent changer. Le temps écoulé complète les signaux manquants. L’animation avance sans revenir en arrière et ne prétend pas mesurer un pourcentage global.
+
+Après une ouverture réussie, le plugin conserve pour ce coffre la durée lissée depuis l’apparition du mode Graph, la part estimée de la phase des plugins et le nombre d’entrées observées. Ces trois valeurs restent dans le stockage local sous `loading-screen:pace-v1`. Échap, le minuteur de secours, les aperçus et les ouvertures sans graphe ne modifient pas cette estimation.
+
+En cas de ralentissement, le dessin descend à environ 10 images/s et une légère pulsation d’opacité reste active. Un blocage du moteur graphique ou du thread d’interface peut néanmoins retarder l’affichage ou la prise en compte d’une nouvelle étape. [onLayoutReady](https://docs.obsidian.md/Reference/TypeScript+API/Workspace/onLayoutReady) libère immédiatement l’interface, même si la construction est incomplète. Aucun délai minimal n’est imposé.
+
+### Réglages du mode Graph
+
+| Réglage | Effet |
+| --- | --- |
+| **Graph size** | Taille du graphe de 10 à 100 %. Au premier chargement, reprend la taille de l’ancien POC. Les changements ultérieurs restent indépendants des médias. |
+| **Node size** | Multiplicateur de 25 à 200 %. Les positions restent identiques. Les grands nœuds peuvent se chevaucher. |
+| **Show loading details** | Affiche sous le graphe le statut de Detailed, puis les étapes du coffre quand elles sont observables. Désactivé par défaut. L’aperçu utilise le message générique. |
+| **Isolated nodes**, **Leaves**, **Branches**, **Hubs**, **Core** | Couleurs des nœuds selon leur nombre de voisins, respectivement 0, 1, 2–8, 9–34 et 35 ou plus. |
+| **Connections** et **Connection opacity** | Couleur et opacité des liens de 0 à 100 %. La valeur initiale est de 36 %. À zéro, le tracé et ses impulsions sont masqués. |
+| **Restore colors** | Rétablit la palette automatique selon le fond. Les tailles, l’opacité et les médias restent inchangés. |
+
+Le cache de disposition reste celui du POC 2. Le tag local `graph-poc-2` conserve le commit `5e11754`. Pour retrouver ce rendu, restaurez son `main.js`, puis rechargez le plugin. Les champs propres au POC 3 sont ignorés par le POC 2.
+
 ### Comparer avec le graphe global
 
 Le premier POC est conservé sous le tag local `graph-poc-1` (commit `4e494f6`). Il ne retenait que les fichiers Markdown. Les orphelins étaient placés après la simulation et les échelles horizontale et verticale différaient. La fenêtre étirait donc les amas et leur périphérie.
 
-Le POC 2 lit le `graph.json` de la configuration active lors de la préparation. Après avoir modifié les [filtres du graphe global](https://obsidian.md/help/plugins/graph), enregistrez-les et relancez l’aperçu. Rouvrez les paramètres de Loading Screen pour lire **Last graph preview or refresh**. Les compteurs distinguent les fichiers, les tags et les cibles non résolues, puis indiquent combien de nœuds et de liens ont été dessinés sur le total après filtrage.
+Le plugin lit le `graph.json` de la configuration active lors de la préparation. Après avoir modifié les [filtres du graphe global](https://obsidian.md/help/plugins/graph), enregistrez-les et relancez l’aperçu. Rouvrez les paramètres de Loading Screen pour lire **Last graph preview or refresh**. Les compteurs distinguent les fichiers, les tags et les cibles non résolues, puis indiquent combien de nœuds et de liens ont été dessinés sur le total après filtrage.
 
 - Les fichiers indexés proviennent de `MetadataCache.getCachedFiles()` et leurs relations de [resolvedLinks](https://docs.obsidian.md/Reference/TypeScript+API/MetadataCache/resolvedLinks). Un trait regroupe les liens entre deux nœuds, dans les deux sens. Les boucles sont exclues. Les tags du corps et des propriétés sont réunis sans distinction de casse.
 - Les interrupteurs des tags, pièces jointes, orphelins et cibles non résolues sont repris. Les fichiers Canvas et Bases restent éligibles lorsque les pièces jointes sont masquées. Les exclusions utilisent `isUserIgnored` si disponible. Ces interfaces internes peuvent évoluer. En leur absence, l’inventaire du coffre peut différer. Une recherche native non vide suspend la préparation, car son langage de requête n’est pas reproduit.
@@ -20,7 +43,7 @@ Le POC 2 lit le `graph.json` de la configuration active lors de la préparation.
 
 - Le Worker applique une répulsion symétrique à toutes les paires, y compris les orphelins. L’attraction centrale dépend du nombre de voisins et les ressorts entre nœuds très connectés sont assouplis. Un dernier passage espace les nœuds proches et ajuste la disposition à un disque. Les deux axes ont la même échelle. Les forces sont propres au POC et indépendantes des curseurs natifs. La taille et la teinte dépendent du nombre de voisins. La vague lumineuse se propage depuis les nœuds centraux.
 - Le mode Graph vérifie les relations cinq secondes après ouverture ou après la dernière notification `resolved`. Le calcul est réutilisé si les paires et le nombre de nœuds sont identiques. Le [stockage local du coffre](https://docs.obsidian.md/Reference/TypeScript+API/App/saveLocalStorage) (Obsidian 1.8.7+) conserve uniquement les coordonnées, degrés, temps d’apparition et indices des liens sous `loading-screen:graph-v2`. Le POC 1 conserve son cache séparé. Aucun fichier de graphe dans le coffre. Sans cache valide, le démarrage utilise Minimal. Sur une version sans cette API, seul l’aperçu Graph est disponible.
-- Au démarrage, le plugin lit le cache sans parcourir le coffre. Le rendu Canvas utilise un Worker avec OffscreenCanvas quand disponible et limite le dessin à 32 images/s et 2,6 mégapixels. La réduction des animations affiche le graphe complet fixe. Les changements de `loadingPluginId` observés dans la liste des plugins activés accélèrent la révélation. Le temps écoulé prend le relais si ce signal interne manque. Le rythme reste indicatif. `onLayoutReady` interrompt le dessin et libère immédiatement l’interface, même avant le premier tracé. La marque `loading-screen:graph-drawn` indique le retour du premier dessin, sans garantie de présentation à l’écran.
+- Au démarrage, le plugin lit le cache sans parcourir le coffre. Le rendu Canvas utilise un Worker avec OffscreenCanvas quand disponible et limite le dessin à 32 images/s et 2,6 mégapixels. La réduction des animations affiche le graphe complet fixe. La marque `loading-screen:graph-drawn` indique le retour du premier dessin, sans garantie de présentation à l’écran.
 
 ### Vérification
 
