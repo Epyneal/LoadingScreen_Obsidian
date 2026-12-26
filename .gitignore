@@ -1,5 +1,9 @@
 /TA-Startup-Screen-POC.zip
 /LoadingScreen-animation-alpha.webm
-/.obsidian*/
+# Vault settings, imported media and any local cache exports
+.obsidian*/
 /loading-screen/data.json
 /loading-screen/media/
+/loading-screen/cache/
+/loading-screen/graph*.json
+/loading-screen/pace*.json
