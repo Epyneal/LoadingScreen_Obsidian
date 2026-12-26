@@ -199,6 +199,13 @@ function setup(options = {}) {
   };
 }
 
+test("the manifest matches the latest compatibility entry", () => {
+  const versions = require("./versions.json");
+  assert.equal(manifest.version, Object.keys(versions).at(-1));
+  assert.equal(versions[manifest.version], manifest.minAppVersion);
+  assert.equal(manifest.isDesktopOnly, true);
+});
+
 test("defaults keep the fullscreen WebM, black background, loop, and 220 ms fade", async () => {
   const h = setup({ dir: ".custom/plugins/loading-screen" });
   assert.equal(h.roots.length, 0, "Settings read does not block Obsidian");
@@ -466,6 +473,63 @@ const links = {
   "Private.md": { "Sub/Topic.md": 4, "Private.md": 1, "image.png": 1, "Ghost.md": 1 },
   "Sub/Topic.md": { "Private.md": 1 }
 };
+
+for (const displayMode of ["minimal", "detailed"]) {
+  test(displayMode + " keeps existing media and settings across a switch to Graph and a restart", async () => {
+    const saved = { ...graphSettings, displayMode, size: 75, fadeMs: 125 };
+    const h = setup({ saved, graph: tinyGraph });
+    await h.plugin.settingsReady;
+    assert.equal(h.writes.length, 0);
+    assert.equal(h.plugin.settings.graphSize, 75);
+    h.ready();
+    await h.plugin.updateSettings({ displayMode: "graph", graphSize: 44, graphDetails: true });
+    await h.plugin.updateSettings({ displayMode });
+    h.resolved();
+    assert.equal([...h.timers.values()].some(timer => timer.ms === 5000), false);
+    assert.deepEqual(h.graphWrites, []);
+    assert.deepEqual(h.paceWrites, []);
+    h.plugin.onunload();
+
+    const restart = setup({ saved: h.writes.at(-1), graph: tinyGraph });
+    await restart.plugin.settingsReady;
+    const { animation, background, status, canvas, fadeMs } = restart.plugin.screen;
+    assert.equal(canvas, undefined);
+    assert.equal(Boolean(status), displayMode === "detailed");
+    assert.equal(animation.style.width, displayMode === "detailed" ? "72%" : "75%");
+    assert.equal(animation.style.objectPosition, "65% 15%");
+    assert.ok(animation.source.endsWith("/media/" + GIF));
+    assert.ok(background.source.endsWith("/media/" + IMAGE));
+    assert.equal(fadeMs, 125);
+    assert.equal(restart.plugin.settings.graphSize, 44);
+    restart.ready();
+    restart.resolved();
+    restart.runTimer(155);
+    assert.equal(restart.timers.size, 0);
+    assert.equal(restart.reads(), 0);
+    assert.deepEqual(restart.writes, []);
+    assert.deepEqual(restart.graphWrites, []);
+    assert.deepEqual(restart.paceWrites, []);
+    restart.plugin.onunload();
+  });
+}
+
+test("without vault storage Graph previews still work and startup respects the details toggle", async t => {
+  fakeWorker(t);
+  for (const graphDetails of [false, true]) {
+    const h = setup({ saved: { ...graphSettings, graphDetails }, notes, links });
+    delete h.plugin.app.loadLocalStorage;
+    delete h.plugin.app.saveLocalStorage;
+    await h.plugin.settingsReady;
+    assert.ok(h.plugin.screen.animation.source.endsWith("/media/" + GIF));
+    assert.equal(Boolean(h.plugin.screen.status), graphDetails);
+    assert.equal(h.reads(), 0);
+    h.ready();
+    await h.plugin.preview();
+    assert.equal(h.plugin.screen.canvas.tagName, "CANVAS");
+    assert.deepEqual(h.writes, []);
+    h.plugin.onunload();
+  }
+});
 
 test("Graph startup uses numeric cache only, respects placement, and immediately stops when ready", async () => {
   const h = setup({ saved: graphSettings, graph: tinyGraph, notes, links });

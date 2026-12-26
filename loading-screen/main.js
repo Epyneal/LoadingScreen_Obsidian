@@ -70,7 +70,7 @@ function readSettings(saved) {
     if (Number.isFinite(saved[key])) values[key] = Math.min(max, Math.max(min, Math.round(saved[key])));
   }
 
-  // POC 2 shared the size control between the graph and media.
+  // Older settings used a single size for both graph and media.
   if (!Number.isFinite(saved.graphSize)) values.graphSize = values.size;
   values.graphDetails = saved.graphDetails === true;
   values.backgroundFile = mediaName("background", saved.backgroundFile);
@@ -728,10 +728,10 @@ class LoadingScreenSettings extends PluginSettingTab {
     };
 
     control("Display mode", "Detailed shows startup status. Graph uses a local layout of your linked notes.")
-      .addDropdown(dropdown => dropdown.addOptions({ minimal: "Minimal", detailed: "Detailed", graph: "Graph (experimental)" })
+      .addDropdown(dropdown => dropdown.addOptions({ minimal: "Minimal", detailed: "Detailed", graph: "Graph" })
         .setValue(values.displayMode).onChange(value => update("displayMode", value, true)));
     if (values.displayMode === "graph") {
-      control("Vault graph", "Uses saved global graph filters. Open preview to prepare the next startup. Without a local layout, Minimal plays instead.");
+      control("Vault graph", "Uses saved global graph filters. Open preview to prepare the next startup. Without a saved layout, your animation plays with the selected level of detail.");
     }
     if (plugin.graphInfo) control("Last graph preview or refresh", plugin.graphInfo);
 
@@ -778,9 +778,9 @@ class LoadingScreenSettings extends PluginSettingTab {
           if (values.displayMode === "graph" && plugin.graphInfo) preview.setDesc(plugin.graphInfo);
         });
       }));
-    control("Reset settings", "Restores the original look and removes imported files from Loading Screen.")
+    control("Reset settings", "Restores the original look and clears imported media, the graph layout and startup timing history.")
       .addButton(button => button.setButtonText("Reset…").onClick(() => {
-        new ConfirmModal(this.app, "Reset Loading Screen?", "The copies of imported media kept by Loading Screen will be removed.",
+        new ConfirmModal(this.app, "Reset Loading Screen?", "Loading Screen will remove its copies of imported media, the saved graph layout and startup timing history.",
           "Reset settings", () => this.perform(() => plugin.resetSettings(), true)).open();
       }));
 
