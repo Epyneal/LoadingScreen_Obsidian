@@ -1,0 +1,12 @@
+{
+  "name": "loading-screen",
+  "version": "1.2.1",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "test": "npm run build && node --check main.js && node --test test.cjs",
+    "release": "npm test"
+  }
+}

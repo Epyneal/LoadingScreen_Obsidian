@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Loading Screen © 2026 Troublante Acide. Distributed without warranty.
 "use strict";
 
 const { Modal, Notice, Plugin, PluginSettingTab, Scope, Setting, getAllTags, normalizePath } = require("obsidian");
 
+// Separate artwork by Diane. The code license does not cover this WebM.
+const DEFAULT_VIDEO = "data:video/webm;base64,__LOADING_SCREEN_WEBM__";
 const PREFIX = "[Loading Screen]";
 const TIMING_PREFIX = "loading-screen:";
 const SAFETY_MS = 60_000;
@@ -80,7 +84,8 @@ function readSettings(saved) {
 
 function readOrder(raw) {
   const order = JSON.parse(raw.replace(/^\uFEFF/, ""));
-  if (!Array.isArray(order) || order.some(id => typeof id !== "string")) {
+  if (!Array.isArray(order) || order.some(id => typeof id !== "string" || !id.trim()) ||
+      new Set(order).size !== order.length) {
     throw new Error("Obsidian’s enabled plugin list is invalid.");
   }
   return order;
@@ -102,7 +107,7 @@ function stopMedia(element) {
 
 async function validateMedia(file, type) {
   const video = type.startsWith("video/");
-  const element = document.createElement(video ? "video" : "img");
+  const element = activeDocument.createElement(video ? "video" : "img");
   const url = URL.createObjectURL(new Blob([file], { type }));
 
   try {
@@ -142,7 +147,14 @@ async function graphOptions(app) {
   const path = normalizePath(configDir + "/graph.json");
   if (!await adapter.exists(path)) return {};
   const raw = await adapter.read(path);
-  return JSON.parse(raw.replace(/^\uFEFF/, ""));
+  const options = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  const flags = ["showAttachments", "showTags", "showOrphans", "hideUnresolved"];
+  if (!options || typeof options !== "object" || Array.isArray(options) ||
+      ("search" in options && typeof options.search !== "string") ||
+      flags.some(key => key in options && typeof options[key] !== "boolean")) {
+    throw new Error("Unrecognized global graph settings. Check the saved graph filters.");
+  }
+  return options;
 }
 
 function graphInput(app, options) {
@@ -152,10 +164,13 @@ function graphInput(app, options) {
   if (options.search?.trim()) throw new Error("Clear the native graph search before preparing Graph.");
   // Use the same indexed paths as the global graph, including Canvas and Bases.
   // Some Obsidian versions do not expose the internal file or exclusion helpers.
-  const paths = cache.getCachedFiles?.() ??
-    (app.vault.getFiles?.() ?? app.vault.getMarkdownFiles()).map(file => file.path);
+  let indexed;
+  try { indexed = cache.getCachedFiles?.(); } catch { /* use the public vault inventory */ }
+  const paths = Array.isArray(indexed) && indexed.every(path => typeof path === "string")
+    ? indexed : (app.vault.getFiles?.() ?? app.vault.getMarkdownFiles()).map(file => file.path);
+  const ignored = path => typeof cache.isUserIgnored === "function" && cache.isUserIgnored(path);
   const files = paths.filter(path => (options.showAttachments || /\.(md|canvas|base)$/i.test(path)) &&
-    !cache.isUserIgnored?.(path)).sort();
+    !ignored(path)).sort();
   const ids = new Map(files.map((path, i) => [path, i]));
   const tags = new Map(), missing = new Map();
   const neighbors = files.map(() => new Set());
@@ -183,7 +198,7 @@ function graphInput(app, options) {
     }
     if (!options.hideUnresolved) {
       for (const name of Object.keys(cache.unresolvedLinks?.[path] ?? {})) {
-        if (!cache.isUserIgnored?.(name)) connect(extraNode(missing, name));
+        if (!ignored(name)) connect(extraNode(missing, name));
       }
     }
   }
@@ -495,14 +510,35 @@ function paintWorker(createPainter) {
 
 const PACE_KEY = "loading-screen:pace-v1";
 
-// Obsidian 1.15 loads community plugins sequentially, then discovers files,
-// initializes metadata and restores the workspace. These are milestones,
+// These fields aren't public API. A changed or throwing getter must never
+// prevent the startup overlay from being dismissed or stop a frame loop.
+function startupSignals(app) {
+  try {
+    const manager = app.plugins;
+    const current = manager?.loadingPluginId;
+    const name = typeof current === "string" && Object.hasOwn(manager.manifests ?? {}, current)
+      ? manager.manifests[current]?.name : null;
+    return {
+      current, name: typeof name === "string" ? name.trim() : "",
+      loaded: manager?.plugins,
+      enabled: manager?.enabledPlugins,
+      preload: Boolean(app.metadataCache.preloadPromise),
+      indexed: app.metadataCache.initialized === true,
+      restoring: app.workspace.initialized === true
+    };
+  } catch {
+    return {};
+  }
+}
+
+// Obsidian can load community plugins sequentially, then discover files,
+// initialize metadata and restore the workspace. These are milestones,
 // not a completion percentage. Never scan the vault or wait for a milestone.
 function startupPace(app, pluginId, nodeCount) {
-  const { plugins, metadataCache, workspace, vault } = app;
-  const enabled = plugins?.enabledPlugins;
+  const { vault } = app;
+  const { enabled } = startupSignals(app);
   const ids = enabled instanceof Set ? [...enabled] : [];
-  const order = ids.slice(ids.indexOf(pluginId) + 1);
+  const order = ids.includes(pluginId) ? ids.slice(ids.indexOf(pluginId) + 1) : [];
   let history;
   try { history = app.loadLocalStorage?.(PACE_KEY); } catch { /* use initial estimates */ }
   const valid = Number.isFinite(history?.duration) && history.duration >= 100 && history.duration <= SAFETY_MS;
@@ -519,35 +555,36 @@ function startupPace(app, pluginId, nodeCount) {
   const ref = vault.on?.("create", () => { enterVault(); files++; });
   return {
     resolved() { resolved = true; },
-    status() {
-      if (workspace.initialized || metadataCache.initialized) return "Restoring workspace…";
-      if (files || metadataCache.preloadPromise) return "Loading vault and metadata…";
+    status(signals) {
+      if (signals.restoring || signals.indexed) return "Restoring workspace…";
+      if (files || signals.preload) return "Loading vault and metadata…";
       return GENERIC_STATUS;
     },
     target(elapsed) {
+      const { current, loaded, preload, indexed, restoring } = startupSignals(app);
       if (vaultAt === undefined) {
-        if (metadataCache.preloadPromise || metadataCache.initialized || resolved || workspace.initialized) {
+        if (preload || indexed || resolved || restoring) {
           enterVault();
         } else {
           // Also catch plugins instantiated between two animation frames.
-          rank = Math.max(rank, order.indexOf(plugins?.loadingPluginId) + 1);
-          for (let i = order.length - 1; plugins?.plugins && i >= rank; i--) {
-            if (Object.hasOwn(plugins.plugins, order[i])) { rank = i + 1; break; }
+          rank = Math.max(rank, order.indexOf(current) + 1);
+          for (let i = order.length - 1; loaded && i >= rank; i--) {
+            if (Object.hasOwn(loaded, order[i])) { rank = i + 1; break; }
           }
           if (rank) stage = share * (rank - 0.5) / order.length;
         }
       }
       if (vaultAt !== undefined) {
         let fraction = 0.46 * Math.min(1, files / Math.max(1, total));
-        if (metadataCache.initialized) fraction = 0.63;
+        if (indexed) fraction = 0.63;
         if (resolved) fraction = 0.76;
-        if (workspace.initialized) fraction = 0.91;
+        if (restoring) fraction = 0.91;
         stage = Math.max(stage, share + (1 - share) * fraction);
       }
       // Smoothly approach the next milestone on long waits. The final nodes
       // have birth times near 0.88, so keep some in reserve until dismissal.
       const time = elapsed / (elapsed + 0.38 * expected);
-      const trackingPlugins = order.length && (plugins?.plugins || plugins?.loadingPluginId);
+      const trackingPlugins = order.length && (loaded || current);
       const estimate = stage || trackingPlugins ? 0.83 * stage + 0.17 * time : time;
       return 0.045 + 0.83 * estimate;
     },
@@ -833,7 +870,6 @@ class LoadingScreenSettings extends PluginSettingTab {
 
 module.exports = class LoadingScreen extends Plugin {
   onload() {
-    this.start = performance.now();
     this.active = true;
     this.settings = { ...DEFAULTS };
     this.writes = Promise.resolve();
@@ -862,9 +898,9 @@ module.exports = class LoadingScreen extends Plugin {
     }));
     this.addCommand({
       id: "preview-graph",
-      name: "Preview Graph",
+      name: "Preview graph",
       callback: () => {
-        void this.preview(document, true).catch(error => {
+        void this.preview(activeDocument, true).catch(error => {
           if (this.active) new Notice(error.message);
         });
       }
@@ -907,24 +943,25 @@ module.exports = class LoadingScreen extends Plugin {
   }
 
   async refreshGraph(job) {
-    const options = await graphOptions(this.app);
-    if (!this.active || job.cancelled) throw new Error("Graph calculation cancelled.");
     let data;
     try {
+      const options = await graphOptions(this.app);
+      if (!this.active || job.cancelled) throw new Error("Graph calculation cancelled.");
       data = graphInput(this.app, options);
     } catch (error) {
       // Do not display a previous, less restrictive graph after a filter change.
-      this.clearGraph();
+      if (this.active && !job.cancelled) this.clearGraph();
       throw error;
     }
     const { input, info } = data;
+    const cached = this.readGraph();
+    const reusable = cached && input.count * 4 === cached.points.length && sameOrder(input.edges, cached.edges);
+    // A worker failure must not leave the previous topology active after a filter change.
+    if (cached && !reusable) this.clearGraph();
     this.graphInfo = info.files + " files, " + info.tags + " tags, " + info.unresolved + " unresolved. " +
       info.shown + "/" + info.nodes + " nodes and " + info.drawn + "/" + info.links + " links shown.";
-    this.log(this.graphInfo);
-    const cached = this.readGraph();
-    if (cached && input.count * 4 === cached.points.length && sameOrder(input.edges, cached.edges)) return cached;
+    if (reusable) return cached;
 
-    const start = performance.now();
     const source = "onmessage = event => postMessage((" + layoutGraph.toString() + ")(event.data))";
     const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
     let worker, timer;
@@ -949,8 +986,6 @@ module.exports = class LoadingScreen extends Plugin {
         };
         worker.postMessage(input);
       });
-      this.log("Graph prepared: " + input.count + " nodes, " + input.edges.length / 2 +
-        " links in " + Math.round(performance.now() - start) + " ms");
       return graph;
     } finally {
       worker?.terminate();
@@ -980,10 +1015,6 @@ module.exports = class LoadingScreen extends Plugin {
     return this.app.vault.adapter;
   }
 
-  log(message) {
-    console.info(PREFIX + " +" + Math.round(performance.now() - this.start) + "ms " + message);
-  }
-
   async getOrder() {
     return readOrder(await this.adapter.read(this.orderPath));
   }
@@ -992,6 +1023,9 @@ module.exports = class LoadingScreen extends Plugin {
     const id = this.manifest.id;
     // Keep Obsidian's in-memory order aligned when this implementation exposes a matching Set.
     const enabled = this.app.plugins?.enabledPlugins;
+    if (enabled != null && !(enabled instanceof Set)) {
+      throw new Error("Unrecognized plugin order. The saved list was left unchanged.");
+    }
     let previous;
     let next;
     await this.adapter.process(this.orderPath, raw => {
@@ -1004,12 +1038,13 @@ module.exports = class LoadingScreen extends Plugin {
       next = [id, ...previous.filter(pluginId => pluginId !== id)];
       return JSON.stringify(next, null, 2) + "\n";
     });
-    if (next && enabled instanceof Set && sameOrder([...enabled], previous)) {
+    const saved = await this.getOrder();
+    if (!sameOrder(saved, next ?? previous)) {
+      throw new Error("Obsidian changed the enabled plugin list. Check the order and try again.");
+    }
+    if (next && enabled instanceof Set && enabled === this.app.plugins?.enabledPlugins && sameOrder([...enabled], previous)) {
       enabled.clear();
       for (const pluginId of next) enabled.add(pluginId);
-    }
-    if ((await this.getOrder())[0] !== id) {
-      throw new Error("Obsidian changed the enabled plugin list. Check the order and try again.");
     }
   }
 
@@ -1089,7 +1124,7 @@ module.exports = class LoadingScreen extends Plugin {
     });
   }
 
-  async preview(target = document, forceGraph = false) {
+  async preview(target = activeDocument, forceGraph = false) {
     await this.settingsReady;
     await this.writes;
     const token = this.previewToken = {};
@@ -1099,7 +1134,7 @@ module.exports = class LoadingScreen extends Plugin {
     }
   }
 
-  openScreen(mode, target = document, graph = null) {
+  openScreen(mode, target = activeDocument, graph = null) {
     if (this.screen) this.dispose(this.screen);
     const screen = { mode, fadeMs: this.settings.fadeMs, document: target, window: target.defaultView };
     this.screen = screen;
@@ -1123,20 +1158,16 @@ module.exports = class LoadingScreen extends Plugin {
     const background = settings.backgroundMode === "gradient"
       ? "linear-gradient(" + settings.angle + "deg, " + settings.gradientStart + ", " + settings.gradientEnd + ")"
       : settings.color;
-    Object.assign(overlay.style, {
-      position: "fixed", inset: "0", zIndex: "2147483647",
-      background, display: "grid", placeItems: "center",
-      opacity: "1", transition: "opacity " + screen.fadeMs + "ms ease-out",
-      overflow: "hidden"
-    });
+    // Obsidian can attach styles.css just after onload. Keep the unstyled
+    // element out of the workspace layout until its positioning rules exist.
+    if (screen.mode === "startup") overlay.hide();
+    overlay.setCssProps({ background, "--loading-screen-fade": screen.fadeMs + "ms" });
 
     if (settings.backgroundMode === "image" && settings.backgroundFile) {
       const image = screen.document.createElement("img");
       screen.background = image;
       image.alt = "";
-      Object.assign(image.style, {
-        position: "absolute", inset: "0", width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none"
-      });
+      image.className = "loading-screen-background";
       image.addEventListener("error", () => {
         if (this.screen !== screen) return;
         image.remove();
@@ -1150,11 +1181,7 @@ module.exports = class LoadingScreen extends Plugin {
       if (screen.mode === "startup") screen.pace = startupPace(this.app, this.manifest.id, graph.points.length / 4);
       const canvas = screen.canvas = screen.document.createElement("canvas");
       canvas.setAttribute("aria-hidden", "true");
-      Object.assign(canvas.style, {
-        position: "absolute", pointerEvents: "none", width: settings.graphSize + "%", height: settings.graphSize + "%",
-        left: settings.horizontal + "%", top: settings.vertical + "%",
-        transform: "translate(-" + settings.horizontal + "%, -" + settings.vertical + "%)"
-      });
+      this.position(canvas, settings, settings.graphSize);
       if (settings.graphDetails) this.addStatusLayout(screen, canvas);
       else overlay.appendChild(canvas);
     } else {
@@ -1164,7 +1191,6 @@ module.exports = class LoadingScreen extends Plugin {
 
     if (screen.mode === "startup") {
       performance.mark(TIMING_PREFIX + "inserted");
-      this.log("Overlay inserted");
       if (screen.status) this.watchStatus(screen);
     } else {
       screen.previousFocus = screen.document.activeElement;
@@ -1200,6 +1226,14 @@ module.exports = class LoadingScreen extends Plugin {
     else if (screen.animation.tagName === "VIDEO") screen.animation.play()?.catch(error => this.mediaFailed(screen, error));
   }
 
+  position(element, settings, size) {
+    element.classList.add("loading-screen-positioned");
+    element.style.width = element.style.height = size + "%";
+    element.style.left = settings.horizontal + "%";
+    element.style.top = settings.vertical + "%";
+    element.style.transform = "translate(-" + settings.horizontal + "%, -" + settings.vertical + "%)";
+  }
+
   addAnimation(screen, settings) {
     const { overlay } = screen;
     const gif = settings.animationFile?.endsWith(".gif");
@@ -1208,19 +1242,12 @@ module.exports = class LoadingScreen extends Plugin {
     const animation = screen.document.createElement(gif ? "img" : "video");
     screen.animation = animation;
     animation.setAttribute("aria-hidden", "true");
-    Object.assign(animation.style, {
-      display: "block", width: size + "%", height: size + "%", objectFit: "contain",
-      pointerEvents: "none"
-    });
+    animation.className = "loading-screen-media";
     if (settings.horizontal !== 50 || settings.vertical !== 50) {
       animation.style.objectPosition = settings.horizontal + "% " + settings.vertical + "%";
     }
-    if (size !== 100 || screen.background) {
-      Object.assign(animation.style, {
-        position: "absolute", left: settings.horizontal + "%", top: settings.vertical + "%",
-        transform: "translate(-" + settings.horizontal + "%, -" + settings.vertical + "%)"
-      });
-    }
+    if (size !== 100 || screen.background) this.position(animation, settings, size);
+    else animation.style.width = animation.style.height = size + "%";
     if (gif) {
       animation.alt = "";
     } else {
@@ -1228,7 +1255,6 @@ module.exports = class LoadingScreen extends Plugin {
         autoplay: true, loop: true, defaultMuted: true, muted: true, playsInline: true, preload: "auto"
       });
       if (screen.mode === "startup") {
-        animation.addEventListener("playing", () => this.log("Video playing"), { once: true });
         screen.frameRequest = animation.requestVideoFrameCallback?.(() => {
           if (this.screen === screen) performance.mark(TIMING_PREFIX + "first-frame");
           screen.frameRequest = undefined;
@@ -1236,32 +1262,22 @@ module.exports = class LoadingScreen extends Plugin {
       }
     }
     animation.addEventListener("error", () => this.mediaFailed(screen, "Animation unavailable"), { once: true });
-    animation.src = this.resource(settings.animationFile
-      ? this.mediaDirectory + "/" + settings.animationFile : this.directory + "/animation.webm");
+    animation.src = settings.animationFile
+      ? this.resource(this.mediaDirectory + "/" + settings.animationFile) : DEFAULT_VIDEO;
     if (detailed) this.addStatusLayout(screen, animation);
     else overlay.appendChild(animation);
   }
 
   addStatusLayout(screen, animation) {
     const layer = screen.document.createElement("div");
-    Object.assign(layer.style, { position: "absolute", inset: "0 0 10%", pointerEvents: "none" });
+    layer.className = "loading-screen-layer";
     layer.appendChild(animation);
     screen.overlay.appendChild(layer);
 
     const caption = screen.document.createElement("div");
     caption.className = "loading-screen-status";
-    Object.assign(caption.style, {
-      position: "absolute", insetInline: "0", bottom: "3%", textAlign: "center",
-      paddingInline: "1rem", pointerEvents: "none"
-    });
     const status = screen.document.createElement("span");
     status.textContent = GENERIC_STATUS;
-    Object.assign(status.style, {
-      display: "inline-block", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis",
-      whiteSpace: "nowrap", padding: "0.35em 0.85em", borderRadius: "0.5em",
-      background: "rgba(0, 0, 0, 0.8)", color: "#fff",
-      font: "500 14px/1.4 var(--font-interface, system-ui)"
-    });
     caption.appendChild(status);
     screen.overlay.appendChild(caption);
     screen.status = status;
@@ -1271,14 +1287,9 @@ module.exports = class LoadingScreen extends Plugin {
   watchStatus(screen) {
     const update = () => {
       if (this.screen !== screen || screen.dismissing) return;
-      const manager = this.app.plugins;
-      // Obsidian sets this field immediately before loading and clears it on success or failure.
-      // The enabled list and instantiated plugins cannot indicate work still in progress.
-      const id = manager?.loadingPluginId;
-      const name = typeof id === "string" && Object.hasOwn(manager.manifests ?? {}, id)
-        ? manager.manifests[id]?.name : null;
-      const message = typeof name === "string" && name.trim()
-        ? "Loading plugin: " + name.trim() : screen.pace?.status() ?? GENERIC_STATUS;
+      const signals = startupSignals(this.app);
+      const message = signals.name
+        ? "Loading plugin: " + signals.name : screen.pace?.status(signals) ?? GENERIC_STATUS;
       this.setStatus(screen, message);
       screen.statusFrame = screen.window.requestAnimationFrame(update);
     };
@@ -1310,7 +1321,7 @@ module.exports = class LoadingScreen extends Plugin {
   dismiss(screen, reason) {
     if (this.screen !== screen || screen.dismissing) return;
     screen.dismissing = true;
-    screen.overlay.style.pointerEvents = "none";
+    screen.overlay.classList.add("is-dismissing");
     const sample = screen.pace?.close(reason === "layout ready");
     screen.pace = null;
     if (sample) {
@@ -1322,7 +1333,6 @@ module.exports = class LoadingScreen extends Plugin {
     screen.stopGraph = null;
     if (screen.mode === "startup") {
       if (reason === "layout ready") performance.mark(TIMING_PREFIX + "layout-ready");
-      this.log("Dismissing: " + reason);
     }
     if (screen.statusFrame !== undefined) {
       screen.window.cancelAnimationFrame(screen.statusFrame);
@@ -1334,7 +1344,6 @@ module.exports = class LoadingScreen extends Plugin {
       this.dispose(screen);
       return;
     }
-    screen.overlay.style.opacity = "0";
     screen.fadeTimer = screen.window.setTimeout(() => this.dispose(screen), screen.fadeMs + 30);
   }
 

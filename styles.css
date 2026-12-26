@@ -1,0 +1,65 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+.loading-screen-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  /* Override the startup hide() only once the full overlay styles are available. */
+  display: grid !important;
+  place-items: center;
+  overflow: hidden;
+  opacity: 1;
+  transition: opacity var(--loading-screen-fade) ease-out;
+}
+
+.loading-screen-overlay.is-dismissing {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.loading-screen-overlay > *,
+.loading-screen-overlay .loading-screen-media {
+  pointer-events: none;
+}
+
+.loading-screen-overlay .loading-screen-background {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.loading-screen-overlay .loading-screen-media {
+  display: block;
+  object-fit: contain;
+}
+
+.loading-screen-overlay .loading-screen-positioned {
+  position: absolute;
+}
+
+.loading-screen-overlay .loading-screen-layer {
+  position: absolute;
+  inset: 0 0 10%;
+}
+
+.loading-screen-overlay .loading-screen-status {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 3%;
+  text-align: center;
+  padding-inline: 1rem;
+}
+
+.loading-screen-overlay .loading-screen-status > span {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.35em 0.85em;
+  border-radius: 0.5em;
+  background: rgba(0, 0, 0, 0.8);
+  color: #fff;
+  font: 500 14px/1.4 var(--font-interface, system-ui);
+}
