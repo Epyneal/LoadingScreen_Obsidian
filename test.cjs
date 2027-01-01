@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-only
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const Module = require("node:module");
 const { test } = require("node:test");
 const load = Module._load;
@@ -35,11 +37,12 @@ Module._load = function (id, ...args) {
     normalizePath: path => path.replace(/\\/g, "/")
   };
 };
-const LoadingScreen = require("./loading-screen/main.js");
-const manifest = require("./loading-screen/manifest.json");
+const LoadingScreen = require("./dist/main.js");
+const manifest = require("./dist/manifest.json");
 Module._load = load;
 
 const GIF = "animation-12345678-9abc-4def-8123-456789abcdef.gif";
+const VIDEO = "animation-12345678-9abc-4def-8123-456789abcdef.webm";
 const IMAGE = "background-12345678-9abc-4def-8123-456789abcdef.png";
 
 function setup(options = {}) {
@@ -72,7 +75,9 @@ function setup(options = {}) {
     const listeners = new Map();
     return {
       tagName: tag.toUpperCase(),
-      style: {},
+      style: {}, classList: new Set(),
+      setCssProps(props) { Object.assign(this.style, props); },
+      hide() { this.style.display = "none"; },
       children: [],
       clientWidth: 1200, clientHeight: 800, ownerDocument: global.document,
       getContext() {
@@ -121,7 +126,7 @@ function setup(options = {}) {
     addEventListener(name, callback) { events.set(name, callback); },
     removeEventListener(name) { events.delete(name); }
   };
-  global.document = {
+  global.activeDocument = global.document = {
     defaultView: global.window,
     createElement: node,
     body: { appendChild(child) { roots.push(child); } },
@@ -200,14 +205,55 @@ function setup(options = {}) {
 }
 
 test("the manifest matches the latest compatibility entry", () => {
+  assert.deepEqual(fs.readdirSync("dist").sort(), ["main.js", "manifest.json", "styles.css"]);
+  assert.deepEqual(manifest, require("./manifest.json"));
+  assert.deepEqual(fs.readFileSync("dist/main.js"), fs.readFileSync("main.js"));
   const versions = require("./versions.json");
   assert.equal(manifest.version, Object.keys(versions).at(-1));
   assert.equal(versions[manifest.version], manifest.minAppVersion);
   assert.equal(manifest.isDesktopOnly, true);
 });
 
-test("defaults keep the fullscreen WebM, black background, loop, and 220 ms fade", async () => {
-  const h = setup({ dir: ".custom/plugins/loading-screen" });
+test("the release contains only source, license, manifest and styles, without embedded media", () => {
+  const read = name => fs.readFileSync(name, "utf8").replace(/\r\n/g, "\n");
+  assert.equal(read("dist/main.js"), read("src/main.js") + "\n/* Plugin code license\n" + read("LICENSE") + "\n*/\n");
+  for (const name of ["manifest.json", "styles.css"]) assert.equal(read("dist/" + name), read(name));
+  for (const name of fs.readdirSync("dist")) {
+    assert.doesNotMatch(read("dist/" + name), /data:(?:video|image)\/|;base64,|animation\.webm|[a-z0-9+/]{1024}/i);
+  }
+});
+
+test("first startup defaults to Graph with dots and prepares the next startup after layout", async t => {
+  fakeWorker(t);
+  const h = setup({ notes, links });
+  assert.equal(h.roots.length, 0, "Settings read does not block Obsidian");
+  await h.plugin.settingsReady;
+  assert.equal(h.plugin.settings.displayMode, "graph");
+  const { overlay, animation, canvas, status } = h.plugin.screen;
+  assert.equal(overlay.style.background, "#000000");
+  assert.equal(overlay.style["--loading-screen-fade"], "220ms");
+  assert.equal(overlay.children[0].className, "loading-screen-dots");
+  assert.equal(overlay.children[0].children.length, 3);
+  assert.deepEqual([animation, canvas, status], [undefined, undefined, undefined]);
+  assert.deepEqual(h.paths, []);
+  assert.equal(h.frames.size, 0);
+  assert.equal(h.reads(), 0);
+  h.ready();
+  h.runTimer(250);
+  assert.equal(overlay.removed, true);
+  h.runTimer(5000);
+  await h.plugin.graphJob;
+  assert.deepEqual(h.writes, []);
+  h.plugin.onunload();
+  const restart = setup({ graph: h.graphWrites.at(-1).value });
+  await restart.plugin.settingsReady;
+  assert.equal(restart.plugin.screen.canvas.tagName, "CANVAS");
+  assert.equal(restart.reads(), 0);
+  restart.plugin.onunload();
+});
+
+test("saved Minimal plays only the imported fullscreen WebM and releases it on dismissal", async () => {
+  const h = setup({ dir: ".custom/plugins/loading-screen", saved: { displayMode: "minimal", animationFile: VIDEO } });
   assert.equal(h.roots.length, 0, "Settings read does not block Obsidian");
   await h.plugin.settingsReady;
   assert.equal(h.plugin.settings.displayMode, "minimal");
@@ -215,18 +261,18 @@ test("defaults keep the fullscreen WebM, black background, loop, and 220 ms fade
   assert.ok(h.tab);
   const { overlay, animation } = h.plugin.screen;
   assert.equal(overlay.style.background, "#000000");
-  assert.equal(overlay.style.transition, "opacity 220ms ease-out");
+  assert.equal(overlay.style["--loading-screen-fade"], "220ms");
   assert.equal(animation.style.width, "100%");
   assert.equal(animation.style.height, "100%");
-  assert.equal(animation.style.objectFit, "contain");
+  assert.equal(animation.className, "loading-screen-media");
   assert.equal(animation.style.transform, undefined);
   assert.deepEqual(overlay.children, [animation]);
   assert.equal(animation.loop, true);
   assert.equal(animation.muted, true);
-  assert.equal(h.paths[0], ".custom/plugins/loading-screen/animation.webm");
+  assert.deepEqual(h.paths, [".custom/plugins/loading-screen/media/" + VIDEO]);
+  assert.equal(animation.source, "app://local/" + h.paths[0]);
   h.ready();
-  assert.equal(overlay.style.pointerEvents, "none");
-  assert.equal(overlay.style.opacity, "0");
+  assert.ok(overlay.classList.has("is-dismissing"));
   h.runTimer(250);
   assert.equal(animation.paused, true);
   assert.equal(animation.canceledFrame, 42);
@@ -244,8 +290,9 @@ test("detailed mode follows the native in-flight ID, never the last plugin insta
   await h.plugin.settingsReady;
   const { status, animation, overlay } = h.plugin.screen;
   assert.equal(status.textContent, "Loading plugin: First plugin");
-  assert.equal(animation.style.width, "96%");
-  assert.equal(overlay.children[0].style.inset, "0 0 10%");
+  assert.equal(animation, undefined);
+  assert.equal(overlay.children[0].children[0].className, "loading-screen-dots");
+  assert.equal(overlay.children[0].className, "loading-screen-layer");
   const firstTransition = status.transition;
   h.paint();
   assert.equal(status.transition, firstTransition);
@@ -268,7 +315,7 @@ test("detailed mode follows the native in-flight ID, never the last plugin insta
 
 test("detailed preview shares placement and uses generic text with no startup observer", async () => {
   const h = setup({ ready: true, reduced: true, saved: {
-    displayMode: "detailed", size: 75, horizontal: 20, vertical: 80
+    displayMode: "detailed", animationFile: VIDEO, size: 75, horizontal: 20, vertical: 80
   } });
   await h.plugin.settingsReady;
   h.plugin.app.plugins.loadingPluginId = "a";
@@ -311,7 +358,7 @@ test("no splash when ready, ready during settings read, or unloaded during setti
 test("Escape, reduced motion, zero fade, and the watchdog preserve fail-open behavior", async () => {
   let h = setup({ config: ".alternate", reduced: true });
   await h.plugin.settingsReady;
-  assert.equal(h.paths[0], ".alternate/plugins/loading-screen/animation.webm");
+  assert.deepEqual(h.paths, []);
   h.events.get("keydown")({ key: "Escape" });
   assert.equal(h.plugin.screen, null);
   h = setup({ saved: { fadeMs: 0 } });
@@ -326,12 +373,13 @@ test("Escape, reduced motion, zero fade, and the watchdog preserve fail-open beh
 });
 
 test("media error, rejected playback, and unload release the screen", async () => {
-  let h = setup();
+  const saved = { displayMode: "minimal", animationFile: VIDEO };
+  let h = setup({ saved });
   await h.plugin.settingsReady;
   h.plugin.screen.animation.listeners.get("error")();
   assert.equal(h.plugin.screen, null);
   assert.equal(h.timers.size, 0);
-  h = setup({ playFails: true });
+  h = setup({ saved, playFails: true });
   await h.plugin.settingsReady;
   await Promise.resolve();
   assert.equal(h.plugin.screen, null);
@@ -346,7 +394,7 @@ test("media error, rejected playback, and unload release the screen", async () =
 
 test("preview and startup share gradient, GIF, geometry, and fade rendering", async () => {
   const h = setup({ saved: {
-    backgroundMode: "gradient", gradientStart: "#112233", gradientEnd: "#445566", angle: 45,
+    displayMode: "minimal", backgroundMode: "gradient", gradientStart: "#112233", gradientEnd: "#445566", angle: 45,
     animationFile: GIF, size: 60, horizontal: 100, vertical: 0, fadeMs: 333
   } });
   await h.plugin.settingsReady;
@@ -358,7 +406,7 @@ test("preview and startup share gradient, GIF, geometry, and fade rendering", as
   assert.equal(startup.animation.style.top, "0%");
   await h.plugin.preview();
   const preview = h.plugin.screen;
-  assert.deepEqual(preview.overlay.style, startup.overlay.style);
+  assert.deepEqual({ ...preview.overlay.style, display: "none" }, startup.overlay.style);
   assert.deepEqual(preview.animation.style, startup.animation.style);
   h.ready();
   assert.equal(h.plugin.screen, preview);
@@ -367,7 +415,7 @@ test("preview and startup share gradient, GIF, geometry, and fade rendering", as
   assert.equal(h.plugin.screen, null);
 });
 
-test("image fallback retains the animation and malformed settings are sanitized", async () => {
+test("image fallback retains the dots and malformed settings are sanitized", async () => {
   const h = setup({ saved: {
     backgroundMode: "image", backgroundFile: IMAGE, animationFile: "../../unsafe.webm",
     color: "red; unsafe", fadeMs: Infinity, size: 900, horizontal: -1
@@ -375,11 +423,13 @@ test("image fallback retains the animation and malformed settings are sanitized"
   await h.plugin.settingsReady;
   const screen = h.plugin.screen;
   assert.equal(screen.overlay.style.background, "#000000");
-  assert.equal(screen.background.style.objectFit, "cover");
+  assert.equal(screen.background.className, "loading-screen-background");
   assert.equal(h.plugin.settings.horizontal, 0);
   assert.equal(h.plugin.settings.size, 100);
   assert.equal(h.plugin.settings.fadeMs, 220);
-  assert.ok(screen.animation.source.endsWith("/loading-screen/animation.webm"));
+  assert.equal(screen.animation, undefined);
+  assert.equal(screen.overlay.children.at(-1).className, "loading-screen-dots");
+  assert.equal(h.paths.length, 1);
   screen.background.listeners.get("error")();
   assert.equal(screen.background.removed, true);
   assert.equal(h.plugin.screen, screen);
@@ -513,6 +563,42 @@ for (const displayMode of ["minimal", "detailed"]) {
   });
 }
 
+test("Graph uses dots with optional details when storage fails or the layout is invalid", async () => {
+  for (const graphDetails of [true, false]) {
+    const h = setup({ saved: { graphDetails, horizontal: 12, vertical: 76 }, graph: { points: [], edges: [] } });
+    if (graphDetails) h.plugin.app.loadLocalStorage = () => { throw new Error("Unavailable"); };
+    await h.plugin.settingsReady;
+    const { overlay, status } = h.plugin.screen;
+    const dots = graphDetails ? overlay.children[0].children[0] : overlay.children[0];
+    assert.equal(dots.className, "loading-screen-dots");
+    assert.equal(dots.style.left, "12%");
+    assert.equal(dots.style.top, "76%");
+    assert.equal(Boolean(status), graphDetails);
+    assert.equal(h.reads(), 0);
+    assert.deepEqual(h.paths, []);
+    assert.deepEqual(h.writes, []);
+    h.plugin.onunload();
+    assert.equal(h.frames.size + h.events.size + h.timers.size, 0);
+  }
+});
+
+test("removing custom media restores dots in Minimal and Detailed previews", async () => {
+  for (const displayMode of ["minimal", "detailed"]) {
+    const h = setup({ ready: true, saved: { displayMode, animationFile: GIF, size: 60 } });
+    await h.plugin.settingsReady;
+    await h.plugin.removeMedia("animation");
+    await h.plugin.preview();
+    const { overlay, status, animation } = h.plugin.screen;
+    const dots = status ? overlay.children[0].children[0] : overlay.children[0];
+    assert.equal(dots.className, "loading-screen-dots");
+    assert.equal(dots.style["--loading-screen-size"], "0.6");
+    assert.equal(animation, undefined);
+    assert.equal(Boolean(status), displayMode === "detailed");
+    assert.deepEqual(h.paths, []);
+    h.plugin.onunload();
+  }
+});
+
 test("without vault storage Graph previews still work and startup respects the details toggle", async t => {
   fakeWorker(t);
   for (const graphDetails of [false, true]) {
@@ -552,7 +638,7 @@ test("Graph startup uses numeric cache only, respects placement, and immediately
   assert.equal(h.reads(), 0);
   h.ready();
   assert.equal(h.frames.size, 0);
-  assert.equal(overlay.style.pointerEvents, "none");
+  assert.ok(overlay.classList.has("is-dismissing"));
   assert.equal(h.events.has("resize"), false);
   assert.equal(h.reads(), 0);
   h.runTimer(250);
@@ -644,11 +730,14 @@ test("Graph refresh follows layout and debounced resolution, including very fast
   h.runTimer(5000);
   await h.plugin.graphJob;
   assert.equal(workers.length, 2);
-  assert.deepEqual(h.graphWrites[1].value.edges, [1, 2]);
+  assert.equal(h.graphWrites[1].value, null, "Invalidate the outdated layout before rebuilding");
+  assert.deepEqual(h.graphWrites[2].value.edges, [1, 2]);
   await h.plugin.resetSettings();
   assert.equal(h.graphWrites.at(-1).value, null);
-  assert.equal(h.plugin.settings.displayMode, "minimal");
+  assert.equal(h.plugin.settings.displayMode, "graph");
   h.resolved();
+  assert.equal(h.timers.size, 1);
+  h.plugin.onunload();
   assert.equal(h.timers.size, 0);
 });
 
@@ -855,7 +944,7 @@ test("A 28 second startup follows plugins, file discovery, metadata and workspac
   h.ready();
   assert.equal(status.textContent, "Workspace ready");
   assert.equal(canvas.transition.canceled, true);
-  assert.equal(overlay.style.pointerEvents, "none");
+  assert.ok(overlay.classList.has("is-dismissing"));
   assert.equal(h.frames.size + h.vaultEvents.size, 0);
   assert.equal(h.paceWrites.length, 0);
   h.runTimer(0);
@@ -986,4 +1075,75 @@ test("Settings tab wires Graph controls to the shared preview and restores only 
   assert.equal(rows.has("Graph size"), false);
   assert.equal(rows.get("Size").value, 77);
   h.plugin.onunload();
+});
+
+test("the overlay stays out of the layout until Obsidian attaches styles.css", async () => {
+  const h = setup();
+  await h.plugin.settingsReady;
+  assert.equal(h.plugin.screen.overlay.style.display, "none");
+  const css = fs.readFileSync("dist/styles.css", "utf8");
+  assert.match(css, /\.loading-screen-overlay\s*\{[^}]*position: fixed;[^}]*display: grid !important;/);
+  assert.match(css, /\.loading-screen-overlay\.is-dismissing\s*\{[^}]*pointer-events: none;/);
+  h.plugin.onunload();
+});
+
+test("order changes reject duplicate IDs, unfamiliar lists and concurrent disk edits", async () => {
+  const duplicate = setup({ ready: true, order: ["a", "loading-screen", "a"] });
+  await assert.rejects(duplicate.plugin.moveToFirst(), /invalid/);
+  const changed = setup({ ready: true });
+  changed.plugin.app.plugins.enabledPlugins = ["loading-screen"];
+  await assert.rejects(changed.plugin.moveToFirst(), /Unrecognized/);
+  assert.deepEqual(await changed.plugin.getOrder(), [...changed.enabled]);
+  const race = setup({ ready: true });
+  race.plugin.adapter.process = async (path, edit) => {
+    edit(await race.plugin.adapter.read(path));
+    race.plugin.adapter.read = async () => '["loading-screen","other"]';
+  };
+  await assert.rejects(race.plugin.moveToFirst(), /changed/);
+  assert.deepEqual([...race.enabled], ["a", "loading-screen", "b", "c"]);
+});
+
+test("throwing internal getters degrade to elapsed time and generic status", async () => {
+  const h = setup({ graph: graduatedGraph(), saved: { ...graphSettings, graphDetails: true } });
+  Object.defineProperty(h.plugin.app.plugins, "loadingPluginId", {
+    get() { throw new Error("Unusable internal API"); }
+  });
+  await h.plugin.settingsReady;
+  h.paint(0);
+  h.paint(2000);
+  assert.ok(h.draws[1].dots > h.draws[0].dots);
+  assert.equal(h.plugin.screen.status.textContent, "Loading Obsidian…");
+  h.ready();
+  h.runTimer(250);
+  assert.equal(h.plugin.screen, null);
+});
+
+test("unreadable or unfamiliar graph filters invalidate the saved layout", async () => {
+  for (const raw of ["{", "null", "[]", '{"search":42}', '{"showTags":"false"}']) {
+    const h = setup({ ready: true, graph: tinyGraph, notes, filters: {} });
+    h.plugin.adapter.read = async () => raw;
+    await assert.rejects(h.plugin.prepareGraph());
+    assert.equal(h.plugin.readGraph(), null);
+  }
+});
+
+test("the public inventory takes over if getCachedFiles changes shape", async t => {
+  const workers = fakeWorker(t);
+  const h = setup({ ready: true, notes, links });
+  h.plugin.app.metadataCache.getCachedFiles = () => new Map();
+  delete h.plugin.app.metadataCache.isUserIgnored;
+  await h.plugin.prepareGraph();
+  assert.equal(workers[0].input.count, notes.length);
+  assert.equal(h.reads(), 1);
+});
+
+test("a failed layout rebuild after a filter change cannot restore stale nodes", async t => {
+  const workers = fakeWorker(t, true);
+  const h = setup({ ready: true, notes: ["One.md"], graph: tinyGraph });
+  const job = h.plugin.prepareGraph();
+  await new Promise(resolve => setImmediate(resolve));
+  workers[0].onerror();
+  await assert.rejects(job, /worker unavailable/);
+  assert.equal(h.plugin.readGraph(), null);
+  assert.ok(workers[0].stopped);
 });
