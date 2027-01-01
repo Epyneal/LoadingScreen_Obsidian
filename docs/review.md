@@ -1,14 +1,14 @@
 # Community readiness · 1.2.1
 
-Reviewed 26 December 2026 against Obsidian’s [developer policies](https://docs.obsidian.md/community-directory/developer-policies), [submission requirements](https://docs.obsidian.md/community-directory/submission-requirements-for-plugins), [submission guide](https://docs.obsidian.md/plugins/releasing/submit-plugin) and [plugin guidelines](https://docs.obsidian.md/plugins/releasing/guidelines).
+Reviewed 1 January 2027 against Obsidian’s [developer policies](https://docs.obsidian.md/community-directory/developer-policies), [submission requirements](https://docs.obsidian.md/community-directory/submission-requirements-for-plugins) and [submission guide](https://docs.obsidian.md/plugins/releasing/submit-plugin).
 
-## Confirmed distribution issues
+## Distribution decision
 
-The 1.2.0 repository lacked a root manifest and license. Its separate WebM would be missing after a directory installation. The candidate adds both root files, embeds the unmodified WebM in the JavaScript build and ships the stylesheet as a standard asset. The ID and settings format stay unchanged. No exact ID or name collision appeared in the [public list](https://github.com/obsidianmd/obsidian-releases/blob/master/community-plugins.json) at review time.
+Obsidian declined permission to distribute the animated logo. This candidate removes the artwork from the source tree, build, release files and screenshots. Earlier Git revisions remain unchanged. The README shows only a synthetic graph, CSS loading dots and a test plugin caption.
 
-**Before publication** confirm Diane’s distribution and reuse terms for the animation and screenshots. The animation assembles a recognizable version of the Obsidian mark. The [brand guidelines](https://obsidian.md/brand) ask creators to leave the logo unchanged and expressly discuss personal icon customization. Clarify permission for this animated interpretation with Obsidian before public distribution. No permission is inferred from repository visibility. No artwork was replaced.
+The root manifest, README and license accompany the source. The [release procedure](./release.md) produces only `main.js`, `manifest.json` and `styles.css`. The ID and settings format stay unchanged. New installations start in Graph. Existing installations retain their saved mode and imported files. Without a usable layout, Graph shows three dots or the user’s selected media and respects the loading details toggle.
 
-The candidate still needs integration on the default branch and a matching public release before submission. No hosted directory review has run.
+No exact ID or name collision appeared in the [public list](https://github.com/obsidianmd/obsidian-releases/blob/master/community-plugins.json) at review time. Integration on the default branch, a matching public release and hosted directory review remain pending.
 
 ## Compatibility and maintenance risks
 
@@ -25,12 +25,12 @@ The published requirements do not categorically prohibit the internals below. Th
 
 ## Code and assets
 
-The plugin code and build scripts use [GPL-3.0-only](../LICENSE). The build includes the license text. There are no npm dependencies or bundled third-party libraries. Obsidian supplies the runtime module and browser APIs. The MIT-licensed [API declarations](https://github.com/obsidianmd/obsidian-api) were consulted for compatibility and are absent from the package. Node built-ins handle the build and tests. The WebM is separate media even when encoded in the build. Its reuse terms remain open.
+The plugin code and build scripts use [GPL-3.0-only](../LICENSE). The build includes the license text. There are no npm dependencies, bundled media or third-party libraries. Obsidian supplies the runtime module and browser APIs. The MIT-licensed [API declarations](https://github.com/obsidianmd/obsidian-api) were consulted for compatibility and are absent from the package. Node built-ins handle the build and tests.
 
 ## Qualification
 
-- All 40 Node tests passed against the built files, including media byte equality, fallback paths, graph bounds, timing, filter changes and cleanup.
-- On Windows with Obsidian Desktop 1.16.2, a disposable profile loaded a test vault with 240 synthetic notes and 260 links. A second test plugin deliberately took 2.4 seconds to load. After copying just the three release assets into an empty plugin folder, separate launches showed the embedded video, live plugin name and cached graph. Verified first-frame or canvas marks, layout dismissal, graph preview and Escape.
-- An isolated 1.2.0 installation saved custom settings, an imported WebM and a graph. Updating only the distribution files preserved settings and imported bytes, reused the graph and played the import. The daily installation was outside this test.
-- Confirmed load-order changes on disk and in memory. An early graph request saw incomplete metadata. After indexing the full graph appeared, and adding a saved search invalidated the cache.
-- Checked declarations for 1.7.2 and 1.16.0. Older runtimes, other operating systems and installation through the live catalog remain untested.
+- All 44 tests passed on Node.js 26.13.1. They cover the distribution contents, first startup and refresh, missing or corrupt storage, mode persistence, imports, graph limits, timing, filter changes and cleanup.
+- On Windows with Obsidian Desktop 1.16.2, a disposable profile loaded 240 synthetic notes and 260 links. A test plugin took 2.4 seconds to load. With only the three release files installed and no cached layout, Graph showed dots. Automatic refresh prepared all 240 nodes and the next launch drew the cached graph.
+- Separate launches showed Minimal with dots and Detailed with a live plugin name. Verified static dots with reduced motion, layout dismissal, graph preview and Escape. Checked load order on disk and in memory. A saved search invalidated the graph cache.
+- A second disposable profile ran 1.2.0 with synthetic media. After replacing only the three distribution files, Minimal remained selected. The settings file, imported WebM and PNG matched byte for byte. Verified playback from the imported path, the background and availability of the prior layout.
+- Older desktop runtimes, other operating systems and installation through the live catalog remain untested.

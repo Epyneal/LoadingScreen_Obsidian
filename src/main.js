@@ -4,8 +4,6 @@
 
 const { Modal, Notice, Plugin, PluginSettingTab, Scope, Setting, getAllTags, normalizePath } = require("obsidian");
 
-// Separate artwork by Diane. The code license does not cover this WebM.
-const DEFAULT_VIDEO = "data:video/webm;base64,__LOADING_SCREEN_WEBM__";
 const PREFIX = "[Loading Screen]";
 const TIMING_PREFIX = "loading-screen:";
 const SAFETY_MS = 60_000;
@@ -21,7 +19,7 @@ const GRAPH_COLORS = {
 };
 const AUTO_COLORS = Object.fromEntries(Object.keys(GRAPH_COLORS).map(key => [key, null]));
 const DEFAULTS = Object.freeze({
-  displayMode: "minimal",
+  displayMode: "graph",
   backgroundMode: "solid",
   color: "#000000",
   gradientStart: "#000000",
@@ -61,7 +59,7 @@ function mediaName(kind, name) {
 function readSettings(saved) {
   const values = { ...DEFAULTS };
   if (!saved || typeof saved !== "object") return values;
-  if (["detailed", "graph"].includes(saved.displayMode)) values.displayMode = saved.displayMode;
+  if (["minimal", "detailed", "graph"].includes(saved.displayMode)) values.displayMode = saved.displayMode;
   if (["solid", "gradient", "image"].includes(saved.backgroundMode)) values.backgroundMode = saved.backgroundMode;
 
   for (const key of ["color", "gradientStart", "gradientEnd", ...Object.keys(GRAPH_COLORS)]) {
@@ -764,11 +762,11 @@ class LoadingScreenSettings extends PluginSettingTab {
         }));
     };
 
-    control("Display mode", "Detailed shows startup status. Graph uses a local layout of your linked notes.")
-      .addDropdown(dropdown => dropdown.addOptions({ minimal: "Minimal", detailed: "Detailed", graph: "Graph" })
+    control("Display mode", "Graph shows your linked notes by default. Minimal shows loading dots or your own media. Detailed adds startup status.")
+      .addDropdown(dropdown => dropdown.addOptions({ graph: "Graph", minimal: "Minimal", detailed: "Detailed" })
         .setValue(values.displayMode).onChange(value => update("displayMode", value, true)));
     if (values.displayMode === "graph") {
-      control("Vault graph", "Uses saved global graph filters. Open preview to prepare the next startup. Without a saved layout, your animation plays with the selected level of detail.");
+      control("Vault graph", "Uses saved global graph filters. Open preview to prepare the next startup. Until a layout is available, you’ll see three dots or the animation you imported in Minimal or Detailed.");
     }
     if (plugin.graphInfo) control("Last graph preview or refresh", plugin.graphInfo);
 
@@ -850,7 +848,7 @@ class LoadingScreenSettings extends PluginSettingTab {
     const current = plugin.settings[info.key];
     const extensions = Object.keys(info.types);
     const format = current ? current.split(".").pop().toUpperCase() + " imported"
-      : kind === "animation" ? "Default animation" : "No image imported";
+      : kind === "animation" ? "Three dots until you import a file" : "No image imported";
     const row = new Setting(this.containerEl).setName(title)
       .setDesc(format + ". " + extensions.map(ext => ext.toUpperCase()).join(", ") + " · up to " + info.limit + " MiB.");
     row.addButton(button => button.setButtonText("Import…").onClick(() => {
@@ -1177,16 +1175,26 @@ module.exports = class LoadingScreen extends Plugin {
       overlay.appendChild(image);
     }
 
+    const detailed = graph || settings.displayMode === "graph" ? settings.graphDetails : settings.displayMode === "detailed";
+    let content;
     if (graph) {
       if (screen.mode === "startup") screen.pace = startupPace(this.app, this.manifest.id, graph.points.length / 4);
       const canvas = screen.canvas = screen.document.createElement("canvas");
       canvas.setAttribute("aria-hidden", "true");
       this.position(canvas, settings, settings.graphSize);
-      if (settings.graphDetails) this.addStatusLayout(screen, canvas);
-      else overlay.appendChild(canvas);
+      content = canvas;
+    } else if (settings.animationFile) {
+      content = this.createAnimation(screen, settings, detailed);
     } else {
-      this.addAnimation(screen, settings);
+      content = screen.document.createElement("div");
+      content.className = "loading-screen-dots";
+      content.setAttribute("aria-hidden", "true");
+      content.setCssProps({ "--loading-screen-size": String(settings.size / 100) });
+      this.position(content, settings);
+      for (let i = 0; i < 3; i++) content.appendChild(screen.document.createElement("span"));
     }
+    if (detailed) this.addStatusLayout(screen, content);
+    else overlay.appendChild(content);
     screen.document.body.appendChild(overlay);
 
     if (screen.mode === "startup") {
@@ -1223,21 +1231,19 @@ module.exports = class LoadingScreen extends Plugin {
     screen.keyboardTarget.addEventListener("keydown", screen.escape, true);
     screen.watchdog = screen.window.setTimeout(() => this.dismiss(screen, "safety timeout"), SAFETY_MS);
     if (graph) animateGraph(screen, graph, settings, error => this.mediaFailed(screen, error));
-    else if (screen.animation.tagName === "VIDEO") screen.animation.play()?.catch(error => this.mediaFailed(screen, error));
+    else if (screen.animation?.tagName === "VIDEO") screen.animation.play()?.catch(error => this.mediaFailed(screen, error));
   }
 
   position(element, settings, size) {
     element.classList.add("loading-screen-positioned");
-    element.style.width = element.style.height = size + "%";
+    if (size !== undefined) element.style.width = element.style.height = size + "%";
     element.style.left = settings.horizontal + "%";
     element.style.top = settings.vertical + "%";
     element.style.transform = "translate(-" + settings.horizontal + "%, -" + settings.vertical + "%)";
   }
 
-  addAnimation(screen, settings) {
-    const { overlay } = screen;
-    const gif = settings.animationFile?.endsWith(".gif");
-    const detailed = settings.displayMode === "detailed" || (settings.displayMode === "graph" && settings.graphDetails);
+  createAnimation(screen, settings, detailed) {
+    const gif = settings.animationFile.endsWith(".gif");
     const size = detailed ? settings.size * 0.96 : settings.size;
     const animation = screen.document.createElement(gif ? "img" : "video");
     screen.animation = animation;
@@ -1262,16 +1268,14 @@ module.exports = class LoadingScreen extends Plugin {
       }
     }
     animation.addEventListener("error", () => this.mediaFailed(screen, "Animation unavailable"), { once: true });
-    animation.src = settings.animationFile
-      ? this.resource(this.mediaDirectory + "/" + settings.animationFile) : DEFAULT_VIDEO;
-    if (detailed) this.addStatusLayout(screen, animation);
-    else overlay.appendChild(animation);
+    animation.src = this.resource(this.mediaDirectory + "/" + settings.animationFile);
+    return animation;
   }
 
-  addStatusLayout(screen, animation) {
+  addStatusLayout(screen, content) {
     const layer = screen.document.createElement("div");
     layer.className = "loading-screen-layer";
-    layer.appendChild(animation);
+    layer.appendChild(content);
     screen.overlay.appendChild(layer);
 
     const caption = screen.document.createElement("div");

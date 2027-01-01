@@ -15,11 +15,7 @@ assert.equal(manifest.id, "loading-screen");
 assert.equal(manifest.version, require("../package.json").version);
 assert.equal(versions[manifest.version], manifest.minAppVersion);
 
-const source = read("src/main.js");
-const marker = "__LOADING_SCREEN_WEBM__";
-assert.equal(source.split(marker).length, 2, "Expected a single media placeholder");
-const webm = fs.readFileSync("assets/animation.webm");
-const main = source.replace(marker, webm.toString("base64")) +
+const main = read("src/main.js") +
   "\n/* Plugin code license\n" + read("LICENSE") + "\n*/\n";
 
 // Leave main.js at the root for build verification and stage only installable assets.

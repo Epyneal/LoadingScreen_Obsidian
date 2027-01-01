@@ -42,6 +42,7 @@ const manifest = require("./dist/manifest.json");
 Module._load = load;
 
 const GIF = "animation-12345678-9abc-4def-8123-456789abcdef.gif";
+const VIDEO = "animation-12345678-9abc-4def-8123-456789abcdef.webm";
 const IMAGE = "background-12345678-9abc-4def-8123-456789abcdef.png";
 
 function setup(options = {}) {
@@ -213,8 +214,46 @@ test("the manifest matches the latest compatibility entry", () => {
   assert.equal(manifest.isDesktopOnly, true);
 });
 
-test("defaults keep the fullscreen WebM, black background, loop, and 220 ms fade", async () => {
-  const h = setup({ dir: ".custom/plugins/loading-screen" });
+test("the release contains only source, license, manifest and styles, without embedded media", () => {
+  const read = name => fs.readFileSync(name, "utf8").replace(/\r\n/g, "\n");
+  assert.equal(read("dist/main.js"), read("src/main.js") + "\n/* Plugin code license\n" + read("LICENSE") + "\n*/\n");
+  for (const name of ["manifest.json", "styles.css"]) assert.equal(read("dist/" + name), read(name));
+  for (const name of fs.readdirSync("dist")) {
+    assert.doesNotMatch(read("dist/" + name), /data:(?:video|image)\/|;base64,|animation\.webm|[a-z0-9+/]{1024}/i);
+  }
+});
+
+test("first startup defaults to Graph with dots and prepares the next startup after layout", async t => {
+  fakeWorker(t);
+  const h = setup({ notes, links });
+  assert.equal(h.roots.length, 0, "Settings read does not block Obsidian");
+  await h.plugin.settingsReady;
+  assert.equal(h.plugin.settings.displayMode, "graph");
+  const { overlay, animation, canvas, status } = h.plugin.screen;
+  assert.equal(overlay.style.background, "#000000");
+  assert.equal(overlay.style["--loading-screen-fade"], "220ms");
+  assert.equal(overlay.children[0].className, "loading-screen-dots");
+  assert.equal(overlay.children[0].children.length, 3);
+  assert.deepEqual([animation, canvas, status], [undefined, undefined, undefined]);
+  assert.deepEqual(h.paths, []);
+  assert.equal(h.frames.size, 0);
+  assert.equal(h.reads(), 0);
+  h.ready();
+  h.runTimer(250);
+  assert.equal(overlay.removed, true);
+  h.runTimer(5000);
+  await h.plugin.graphJob;
+  assert.deepEqual(h.writes, []);
+  h.plugin.onunload();
+  const restart = setup({ graph: h.graphWrites.at(-1).value });
+  await restart.plugin.settingsReady;
+  assert.equal(restart.plugin.screen.canvas.tagName, "CANVAS");
+  assert.equal(restart.reads(), 0);
+  restart.plugin.onunload();
+});
+
+test("saved Minimal plays only the imported fullscreen WebM and releases it on dismissal", async () => {
+  const h = setup({ dir: ".custom/plugins/loading-screen", saved: { displayMode: "minimal", animationFile: VIDEO } });
   assert.equal(h.roots.length, 0, "Settings read does not block Obsidian");
   await h.plugin.settingsReady;
   assert.equal(h.plugin.settings.displayMode, "minimal");
@@ -230,10 +269,8 @@ test("defaults keep the fullscreen WebM, black background, loop, and 220 ms fade
   assert.deepEqual(overlay.children, [animation]);
   assert.equal(animation.loop, true);
   assert.equal(animation.muted, true);
-  assert.deepEqual(h.paths, []);
-  const prefix = "data:video/webm;base64,";
-  assert.ok(animation.source.startsWith(prefix));
-  assert.deepEqual(Buffer.from(animation.source.slice(prefix.length), "base64"), fs.readFileSync("assets/animation.webm"));
+  assert.deepEqual(h.paths, [".custom/plugins/loading-screen/media/" + VIDEO]);
+  assert.equal(animation.source, "app://local/" + h.paths[0]);
   h.ready();
   assert.ok(overlay.classList.has("is-dismissing"));
   h.runTimer(250);
@@ -253,7 +290,8 @@ test("detailed mode follows the native in-flight ID, never the last plugin insta
   await h.plugin.settingsReady;
   const { status, animation, overlay } = h.plugin.screen;
   assert.equal(status.textContent, "Loading plugin: First plugin");
-  assert.equal(animation.style.width, "96%");
+  assert.equal(animation, undefined);
+  assert.equal(overlay.children[0].children[0].className, "loading-screen-dots");
   assert.equal(overlay.children[0].className, "loading-screen-layer");
   const firstTransition = status.transition;
   h.paint();
@@ -277,7 +315,7 @@ test("detailed mode follows the native in-flight ID, never the last plugin insta
 
 test("detailed preview shares placement and uses generic text with no startup observer", async () => {
   const h = setup({ ready: true, reduced: true, saved: {
-    displayMode: "detailed", size: 75, horizontal: 20, vertical: 80
+    displayMode: "detailed", animationFile: VIDEO, size: 75, horizontal: 20, vertical: 80
   } });
   await h.plugin.settingsReady;
   h.plugin.app.plugins.loadingPluginId = "a";
@@ -335,12 +373,13 @@ test("Escape, reduced motion, zero fade, and the watchdog preserve fail-open beh
 });
 
 test("media error, rejected playback, and unload release the screen", async () => {
-  let h = setup();
+  const saved = { displayMode: "minimal", animationFile: VIDEO };
+  let h = setup({ saved });
   await h.plugin.settingsReady;
   h.plugin.screen.animation.listeners.get("error")();
   assert.equal(h.plugin.screen, null);
   assert.equal(h.timers.size, 0);
-  h = setup({ playFails: true });
+  h = setup({ saved, playFails: true });
   await h.plugin.settingsReady;
   await Promise.resolve();
   assert.equal(h.plugin.screen, null);
@@ -355,7 +394,7 @@ test("media error, rejected playback, and unload release the screen", async () =
 
 test("preview and startup share gradient, GIF, geometry, and fade rendering", async () => {
   const h = setup({ saved: {
-    backgroundMode: "gradient", gradientStart: "#112233", gradientEnd: "#445566", angle: 45,
+    displayMode: "minimal", backgroundMode: "gradient", gradientStart: "#112233", gradientEnd: "#445566", angle: 45,
     animationFile: GIF, size: 60, horizontal: 100, vertical: 0, fadeMs: 333
   } });
   await h.plugin.settingsReady;
@@ -376,7 +415,7 @@ test("preview and startup share gradient, GIF, geometry, and fade rendering", as
   assert.equal(h.plugin.screen, null);
 });
 
-test("image fallback retains the animation and malformed settings are sanitized", async () => {
+test("image fallback retains the dots and malformed settings are sanitized", async () => {
   const h = setup({ saved: {
     backgroundMode: "image", backgroundFile: IMAGE, animationFile: "../../unsafe.webm",
     color: "red; unsafe", fadeMs: Infinity, size: 900, horizontal: -1
@@ -388,7 +427,9 @@ test("image fallback retains the animation and malformed settings are sanitized"
   assert.equal(h.plugin.settings.horizontal, 0);
   assert.equal(h.plugin.settings.size, 100);
   assert.equal(h.plugin.settings.fadeMs, 220);
-  assert.ok(screen.animation.source.startsWith("data:video/webm;base64,"));
+  assert.equal(screen.animation, undefined);
+  assert.equal(screen.overlay.children.at(-1).className, "loading-screen-dots");
+  assert.equal(h.paths.length, 1);
   screen.background.listeners.get("error")();
   assert.equal(screen.background.removed, true);
   assert.equal(h.plugin.screen, screen);
@@ -521,6 +562,42 @@ for (const displayMode of ["minimal", "detailed"]) {
     restart.plugin.onunload();
   });
 }
+
+test("Graph uses dots with optional details when storage fails or the layout is invalid", async () => {
+  for (const graphDetails of [true, false]) {
+    const h = setup({ saved: { graphDetails, horizontal: 12, vertical: 76 }, graph: { points: [], edges: [] } });
+    if (graphDetails) h.plugin.app.loadLocalStorage = () => { throw new Error("Unavailable"); };
+    await h.plugin.settingsReady;
+    const { overlay, status } = h.plugin.screen;
+    const dots = graphDetails ? overlay.children[0].children[0] : overlay.children[0];
+    assert.equal(dots.className, "loading-screen-dots");
+    assert.equal(dots.style.left, "12%");
+    assert.equal(dots.style.top, "76%");
+    assert.equal(Boolean(status), graphDetails);
+    assert.equal(h.reads(), 0);
+    assert.deepEqual(h.paths, []);
+    assert.deepEqual(h.writes, []);
+    h.plugin.onunload();
+    assert.equal(h.frames.size + h.events.size + h.timers.size, 0);
+  }
+});
+
+test("removing custom media restores dots in Minimal and Detailed previews", async () => {
+  for (const displayMode of ["minimal", "detailed"]) {
+    const h = setup({ ready: true, saved: { displayMode, animationFile: GIF, size: 60 } });
+    await h.plugin.settingsReady;
+    await h.plugin.removeMedia("animation");
+    await h.plugin.preview();
+    const { overlay, status, animation } = h.plugin.screen;
+    const dots = status ? overlay.children[0].children[0] : overlay.children[0];
+    assert.equal(dots.className, "loading-screen-dots");
+    assert.equal(dots.style["--loading-screen-size"], "0.6");
+    assert.equal(animation, undefined);
+    assert.equal(Boolean(status), displayMode === "detailed");
+    assert.deepEqual(h.paths, []);
+    h.plugin.onunload();
+  }
+});
 
 test("without vault storage Graph previews still work and startup respects the details toggle", async t => {
   fakeWorker(t);
@@ -657,8 +734,10 @@ test("Graph refresh follows layout and debounced resolution, including very fast
   assert.deepEqual(h.graphWrites[2].value.edges, [1, 2]);
   await h.plugin.resetSettings();
   assert.equal(h.graphWrites.at(-1).value, null);
-  assert.equal(h.plugin.settings.displayMode, "minimal");
+  assert.equal(h.plugin.settings.displayMode, "graph");
   h.resolved();
+  assert.equal(h.timers.size, 1);
+  h.plugin.onunload();
   assert.equal(h.timers.size, 0);
 });
 

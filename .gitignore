@@ -1,5 +1,6 @@
 /TA-Startup-Screen-POC.zip
-/LoadingScreen-animation-alpha.webm
+# Local animation sources are never part of a release.
+*.webm
 /main.js
 /dist/
 /node_modules/
